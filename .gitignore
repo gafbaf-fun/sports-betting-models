@@ -1,0 +1,28 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+.venv/
+.claude/
+
+# Local databases, trained model binaries, caches, logs, and personal ledgers
+data/
+model/data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.pkl
+*.joblib
+*.log
+*.lock
+bet_tracker.json
+account.json
+
+# Python & OS artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.DS_Store
+.pytest_cache/
