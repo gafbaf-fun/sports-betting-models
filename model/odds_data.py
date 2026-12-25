@@ -170,11 +170,9 @@ def fetch_player_props(bookmaker_filter=DEFAULT_BOOKMAKER):
 
                 chosen = best_line if (best_line and best_bal <= 0.10) else lines[0]
                 over_price = chosen.get("over_price")
-                under_price = (
-                    _estimate_under_price(over_price)
-                    if (best_line and best_bal <= 0.10)
-                    else chosen.get("under_price")
-                )
+                under_price = chosen.get("under_price")
+                if under_price is None and best_line and best_bal <= 0.10:
+                    under_price = _estimate_under_price(over_price)
                 props_dict[(event_id, player_name, prop_type)] = {
                     "game_id": event_id,
                     "player_name": player_name,

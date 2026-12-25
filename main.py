@@ -36,6 +36,7 @@ from model.database import (
     save_player_game_stats,
     save_team_stats,
 )
+from model.espn_sync import _eastern_game_date
 from model.ev_calculator import find_ev_opportunities, format_ev_output, summarize_opportunities
 from model.nba_data import fetch_recent_game_results, fetch_recent_player_box_scores, fetch_team_stats
 from model.odds_data import fetch_nba_odds, get_consensus_odds
@@ -330,7 +331,9 @@ def run_update():
                 save_ev_opportunity(opp, conn)
                 if opp.get("expected_value", 0) >= EV_TRACKING_THRESHOLD:
                     save_bet_outcome({
-                        "bet_type": "moneyline", "game_id": opp.get("game_id"),
+                        "bet_type": "moneyline",
+                        "game_id": opp.get("game_id"),
+                        "game_date": _eastern_game_date(opp.get("commence_time")),
                         "team_or_player": opp.get("team"), "prediction": "win",
                         "odds": opp.get("odds"), "model_prob": opp.get("model_prob"),
                         "expected_value": opp.get("expected_value"), "ev_threshold": EV_TRACKING_THRESHOLD,

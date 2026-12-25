@@ -668,5 +668,57 @@ class TestWeeklyKellyAndGoLive(unittest.TestCase):
         self.assertEqual(spread["verdict"], "INFORMATIONAL-ONLY")
 
 
+class TestPredictorCacheInvalidation(unittest.TestCase):
+    def test_refits_engine_on_db_update_and_reloads_on_model_update(self):
+        import json
+        from unittest.mock import patch
+        from model.nfl import predictor as pred_mod
+        from model.nfl.database import upsert_games
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "nfl.db")
+            mdir = os.path.join(tmp, "models")
+            os.makedirs(mdir, exist_ok=True)
+            meta_path = os.path.join(mdir, "nfl_signal_a_metadata.json")
+            with open(meta_path, "w", encoding="utf-8") as fh:
+                json.dump({"model_version": "team_v1"}, fh)
+
+            upsert_games([{
+                "game_id": "2026_01_NYJ_BUF", "season": 2026, "week": 1, "game_type": "REG",
+                "gameday": "2026-09-13", "home_team": "BUF", "away_team": "NYJ",
+                "home_score": 21, "away_score": 14, "result": 7, "total": 35,
+            }], db_path=db)
+
+            with patch.object(pred_mod.NFLSignalATrainer, "load", return_value=object()) as load_a, \
+                 patch.object(pred_mod.NFLSignalBTrainer, "load", return_value=object()):
+                p1 = pred_mod.get_nfl_predictor(db_path=db, model_dir=mdir)
+                self.assertEqual(p1.model_version, "team_v1")
+                eng1 = p1._engine_through(2026, 3)
+                # Same DB and week reuses the fitted engine.
+                self.assertIs(p1._engine_through(2026, 3), eng1)
+                elo_before = eng1.build_matchup_features("BUF", "NYJ", 2026, 3)["home_elo"]
+
+                # Syncing week 2 results while scoring week 3 forces an engine refit.
+                upsert_games([{
+                    "game_id": "2026_02_MIA_BUF", "season": 2026, "week": 2, "game_type": "REG",
+                    "gameday": "2026-09-20", "home_team": "BUF", "away_team": "MIA",
+                    "home_score": 38, "away_score": 3, "result": 35, "total": 41,
+                }], db_path=db)
+                eng2 = p1._engine_through(2026, 3)
+                self.assertIsNot(eng2, eng1)
+                elo_after = eng2.build_matchup_features("BUF", "NYJ", 2026, 3)["home_elo"]
+                self.assertGreater(elo_after, elo_before)
+
+                # Promoting a new model replaces the cached predictor.
+                tmp_meta = meta_path + ".new"
+                with open(tmp_meta, "w", encoding="utf-8") as fh:
+                    json.dump({"model_version": "team_v2_promoted"}, fh)
+                os.replace(tmp_meta, meta_path)
+                p2 = pred_mod.get_nfl_predictor(db_path=db, model_dir=mdir)
+                self.assertIsNot(p2, p1)
+                self.assertEqual(p2.model_version, "team_v2_promoted")
+                self.assertEqual(load_a.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

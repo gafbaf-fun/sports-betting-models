@@ -364,6 +364,18 @@ def _finite(value):
     return out if math.isfinite(out) else None
 
 
+def _related_bet_penalty(residuals_by_game):
+    """How many times fewer independent bets the decided bets are worth (>= 1.0).
+
+    Bets in one game (same script, teammates, alternate lines) tend to win or lose together.
+    This is the variance of the per-game totals over the variance if every bet were independent:
+    1.0 when related bets do not move together, up to the bets per game when they always do.
+    """
+    per_bet = sum(r * r for rs in residuals_by_game.values() for r in rs)
+    per_game = sum(sum(rs) ** 2 for rs in residuals_by_game.values())
+    return max(1.0, per_game / per_bet) if per_bet > 0 else 1.0
+
+
 def _real_line_roi(snapshots_df, prop_type, actual_lookup, spec_lookup):
     """Flat-stake ROI betting model-positive-EV sides at REAL (non-estimated) prices."""
     empty = {
@@ -395,9 +407,8 @@ def _real_line_roi(snapshots_df, prop_type, actual_lookup, spec_lookup):
             _dedup_order.append(_key)
         elif _snap_time >= _deduped[_key][0]:
             _deduped[_key] = (_snap_time, _rec)
-    settled_games = set()
-    decided_bet_games = set()
-    settled = 0
+    settled_player_games = set()
+    residuals_by_game = {}  # decided bets: result minus break-even probability
     wins = losses = pushes = 0
     profit = 0.0
     breakeven_sum = 0.0
@@ -434,10 +445,7 @@ def _real_line_roi(snapshots_df, prop_type, actual_lookup, spec_lookup):
             continue
         # Only count settled after a walk-forward spec match, once per
         # distinct settled player-game.
-        _settled_key = (game_id, player_id)
-        if _settled_key not in settled_games:
-            settled_games.add(_settled_key)
-            settled += 1
+        settled_player_games.add((game_id, player_id))
         probs = distribution_probs(spec, line)
         p_over, p_under = probs["p_over"], probs["p_under"]
         candidates = []
@@ -458,38 +466,47 @@ def _real_line_roi(snapshots_df, prop_type, actual_lookup, spec_lookup):
         else:
             went_over = actual > line
             outcome = "win" if went_over == (side == "over") else "loss"
+        if outcome == "push":
+            pushes += 1
+            continue
+        breakeven = 1.0 / american_to_decimal(price)
+        residuals_by_game.setdefault(game_id, []).append((1.0 if outcome == "win" else 0.0) - breakeven)
+        breakeven_sum += breakeven
         if outcome == "win":
             wins += 1
-            decided_bet_games.add((game_id, player_id))
             profit += american_to_decimal(price) - 1.0
-            breakeven_sum += 1.0 / american_to_decimal(price)
-        elif outcome == "loss":
-            losses += 1
-            decided_bet_games.add((game_id, player_id))
-            profit -= 1.0
-            breakeven_sum += 1.0 / american_to_decimal(price)
         else:
-            pushes += 1
+            losses += 1
+            profit -= 1.0
+    settled = len(settled_player_games)
     bets = wins + losses + pushes
     decided = wins + losses
     p_be = breakeven_sum / decided if decided else None
     p_value = None
+    note = "Settled rows joined to walk-forward specs; only non-estimated prices bet." if settled else empty["note"]
+    penalty = _related_bet_penalty(residuals_by_game)
     if decided and p_be is not None and 0.0 < p_be < 1.0:
-        p_value = float(binomtest(int(wins), int(decided), float(p_be), alternative="greater").pvalue)
+        # Shrink the sample by the penalty, rounding against the model.
+        eff_wins = math.floor(wins / penalty + 1e-9)
+        eff_bets = max(eff_wins, math.ceil(decided / penalty - 1e-9))
+        p_value = float(binomtest(eff_wins, eff_bets, float(p_be), alternative="greater").pvalue)
+        if penalty > 1.0:
+            note += f" Related bets penalized: {decided} decided bets count as {decided / penalty:.1f} in the binomial test."
     return {
         "n_snapshots_considered": int(considered),
         "n_real_settled": int(settled),
-        "n_distinct_settled_games": int(len(settled_games)),
+        "n_distinct_settled_games": len({gid for gid, _ in settled_player_games}),
         "n_bets": int(bets),
         "n_decided_bets": int(decided),
-        "n_distinct_bet_games": int(len(decided_bet_games)),
+        "n_distinct_bet_games": int(len(residuals_by_game)),
+        "related_bet_penalty": float(penalty),
         "wins": int(wins), "losses": int(losses), "pushes": int(pushes),
         "record": f"{wins}-{losses}-{pushes}",
         "flat_roi": float(profit / bets) if bets else None,
         "flat_profit_units": float(profit),
         "p_value": p_value,
         "p_breakeven": p_be,
-        "note": "Settled rows joined to walk-forward specs; only non-estimated prices bet." if settled else empty["note"],
+        "note": note,
     }
 
 
@@ -718,7 +735,8 @@ def _render_markdown(report):
         "",
         "Honest go-live gate per prop (ALL required for GO-LIVE): >= 30 decided real "
         "closing-line bets across >= 30 distinct bet games, real ROI > 0, one-sided "
-        "binomial p < 0.05 vs break-even, mean multi-threshold ECE <= 0.03, max threshold "
+        "binomial p < 0.05 vs break-even (bets sharing a game count for less when they win "
+        "and lose together), mean multi-threshold ECE <= 0.03, max threshold "
         "ECE <= 0.045, beats trailing-EWMA MAE, beats Naive Gaussian Brier/LogLoss, and "
         "(Anytime TD) beats Bernoulli-EWMA `clip(anytime_td_rate_ewma8,0.01,0.99)` "
         "Brier/LogLoss. Without >= 30 decided bets, a calibrated prop (mean ECE <= 0.03, "

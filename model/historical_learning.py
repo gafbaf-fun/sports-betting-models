@@ -11,6 +11,7 @@ import requests
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import DEFAULT_BOOKMAKER, EV_TRACKING_THRESHOLD, ODDS_API_BASE_URL, ODDS_API_KEY
 from model.database import get_connection, resolve_bet, save_bet_outcome, save_game_result
+from model.espn_sync import _eastern_game_date
 from model.ev_calculator import calculate_ev  # noqa: F401
 from model.nba_data import fetch_team_stats
 from model.predictor import predict_game, predict_spread
@@ -55,15 +56,25 @@ def _record_and_resolve_bet(conn, stats, bet_type, game_id, team, prediction, od
     if ev is None or ev < EV_TRACKING_THRESHOLD:
         return
 
-    bet_data = {
-        "bet_type": bet_type, "game_id": game_id, "team_or_player": team,
-        "prediction": prediction, "odds": odds, "model_prob": prob,
-        "expected_value": ev, "ev_threshold": EV_TRACKING_THRESHOLD,
-    }
-    if line is not None:
-        bet_data["line"] = line
-    save_bet_outcome(bet_data, conn)
-    stats["bets_created"] += 1
+    # Bets are resolved as soon as they are saved, so save_bet_outcome's check for
+    # unresolved duplicates can't see one from an earlier, overlapping run.
+    find_bet = """SELECT id, resolved_at FROM bet_outcomes
+           WHERE game_id = ? AND team_or_player = ? AND bet_type = ?
+           ORDER BY placed_at DESC LIMIT 1"""
+    row = conn.execute(find_bet, (game_id, team, bet_type)).fetchone()
+    if row and row[1] is not None:
+        return
+
+    if row is None:
+        bet_data = {
+            "bet_type": bet_type, "game_id": game_id, "team_or_player": team,
+            "prediction": prediction, "odds": odds, "model_prob": prob,
+            "expected_value": ev, "ev_threshold": EV_TRACKING_THRESHOLD,
+        }
+        if line is not None:
+            bet_data["line"] = line
+        save_bet_outcome(bet_data, conn)
+        stats["bets_created"] += 1
 
     if outcome is None:
         result, profit = "push", 0.0
@@ -72,12 +83,7 @@ def _record_and_resolve_bet(conn, stats, bet_type, game_id, team, prediction, od
         profit = calculate_bet_profit(odds, won=outcome, stake=1.0)
         stats["wins" if outcome else "losses"] += 1
 
-    row = conn.execute(
-        """SELECT id FROM bet_outcomes
-           WHERE game_id = ? AND team_or_player = ? AND bet_type = ?
-           ORDER BY placed_at DESC LIMIT 1""",
-        (game_id, team, bet_type),
-    ).fetchone()
+    row = row or conn.execute(find_bet, (game_id, team, bet_type)).fetchone()
     if row:
         resolve_bet(row[0], result, profit, conn)
         stats["bets_resolved"] += 1
@@ -109,10 +115,14 @@ def run_historical_learning(days_back=7, bookmaker_filter=None):
             continue
 
         winner = home_team if home_score > away_score else (away_team if away_score > home_score else None)
-        game_date = commence_time[:10] if commence_time else datetime.now().strftime("%Y-%m-%d")
+        # Same US/Eastern date and abbreviations as espn_sync, so save_game_result
+        # recognises a game that is already stored.
+        game_date = _eastern_game_date(commence_time) or datetime.now().strftime("%Y-%m-%d")
+        home_abbrev, away_abbrev = team_to_abbrev(home_team), team_to_abbrev(away_team)
         save_game_result({
-            "game_id": game_id, "game_date": game_date, "home_team": home_team,
-            "away_team": away_team, "home_score": home_score, "away_score": away_score, "winner": winner,
+            "game_id": game_id, "game_date": game_date, "home_team": home_abbrev,
+            "away_team": away_abbrev, "home_score": home_score, "away_score": away_score,
+            "winner": team_to_abbrev(winner),
         }, conn)
 
         try:
@@ -139,7 +149,6 @@ def run_historical_learning(days_back=7, bookmaker_filter=None):
             continue
 
         markets = {m.get("key"): m.get("outcomes", []) for m in bm.get("markets", [])}
-        home_abbrev, away_abbrev = team_to_abbrev(home_team), team_to_abbrev(away_team)
         pred = predict_game(home_abbrev, away_abbrev, team_stats_df)
         if not pred or "error" in pred:
             stats["errors"] += 1

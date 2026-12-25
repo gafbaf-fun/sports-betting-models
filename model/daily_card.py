@@ -1651,6 +1651,38 @@ def grade_parlay(bet, by_id):
     return "WIN", f"all {len(legs)} legs won", None
 
 
+def _sync_user_bet_result(conn, bet, now_iso):
+    """Copy a settled NBA ledger bet's result into `user_bets` (no commit).
+
+    Returns True if a row was written. Reads first, so a bet already in sync
+    never takes SQLite's write lock.
+    """
+    from model import daily_bet_tracker
+
+    bet_id = bet.get("bet_id")
+    if (bet.get("status") not in ("WIN", "LOSS", "PUSH")
+            or not isinstance(bet.get("profit_loss"), (int, float))
+            or not isinstance(bet_id, (str, int)) or not bet_id
+            or daily_bet_tracker.normalize_sport(bet.get("sport")) != "nba"):
+        return False
+    result, profit = bet["status"].lower(), float(bet["profit_loss"])
+    rows = conn.execute(
+        """SELECT actual_result, profit_loss, resolved_at FROM user_bets
+           WHERE game_id = ? AND LOWER(COALESCE(sport, 'nba')) = 'nba'""",
+        (bet_id,),
+    ).fetchall()
+    if not rows:
+        return daily_bet_tracker._ensure_user_bet_row(conn, bet)
+    if all(r[0] == result and r[1] is not None and abs(r[1] - profit) < 0.005 and r[2] for r in rows):
+        return False
+    conn.execute(
+        """UPDATE user_bets SET actual_result = ?, profit_loss = ?, resolved_at = ?
+           WHERE game_id = ? AND LOWER(COALESCE(sport, 'nba')) = 'nba'""",
+        (result, profit, bet.get("settled_at") or bet.get("resolved_at") or now_iso, bet_id),
+    )
+    return True
+
+
 def settle_pending_bets(conn=None, ledger_path=None, verbose=True, account_path=None):
     """
     Grade PENDING ledger bets whose games are final and mirror results into
@@ -1732,19 +1764,27 @@ def settle_pending_bets(conn=None, ledger_path=None, verbose=True, account_path=
                 if graded:
                     apply(bet, *graded)
 
-            if details:
-                ledger["updated_at"] = now_iso
-                tmp = f"{path}.tmp"
-                with open(tmp, "w") as f:
-                    json.dump(ledger, f, indent=2)
-                os.replace(tmp, path)
-                for d in details:
-                    conn.execute(
-                        """UPDATE user_bets SET actual_result = ?, profit_loss = ?, resolved_at = ?
-                           WHERE game_id = ? AND actual_result IS NULL""",
-                        (d["status"].lower(), d["profit_loss"], now_iso, d["bet_id"]),
-                    )
-                conn.commit()
+            # The ledger is what the account is paid from, so it alone settles a
+            # bet. Stage the user_bets rows first (a locked database then leaves
+            # both stores untouched), save the ledger, and commit last. A crash
+            # in between leaves only user_bets behind; the next run copies the
+            # saved result across instead of grading the bet again.
+            try:
+                synced = False
+                for bet in bets:
+                    if isinstance(bet, dict) and _sync_user_bet_result(conn, bet, now_iso):
+                        synced = True
+                if details:
+                    ledger["updated_at"] = now_iso
+                    tmp = f"{path}.tmp"
+                    with open(tmp, "w") as f:
+                        json.dump(ledger, f, indent=2)
+                    os.replace(tmp, path)
+                if synced:
+                    conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
             pending = sum(
                 1 for b in bets
                 if isinstance(b, dict) and b.get("status") == "PENDING"

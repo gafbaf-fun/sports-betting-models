@@ -2,6 +2,7 @@
 import fcntl
 import hashlib
 import io
+import itertools
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ import tempfile
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from model.nfl import clv_tracker, retrain
@@ -97,11 +99,17 @@ class RetrainBase(unittest.TestCase):
             "omit_prop_type": False, "fail_load_on_live": False,
             "raise_keyboard_interrupt": False,
         }
+        clock = itertools.count()
+        base_now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
         p1 = mock.patch.object(retrain, "train_team_challenger", self._fake_team_train)
         p2 = mock.patch.object(retrain, "train_prop_challenger", self._fake_prop_train)
         p3 = mock.patch.object(retrain, "load_team_predictor", self._fake_load_team)
         p4 = mock.patch.object(retrain, "load_prop_predictor", self._fake_load_prop)
-        for p in (p1, p2, p3, p4):
+        p5 = mock.patch.object(
+            retrain, "_utc_now",
+            side_effect=lambda: base_now + timedelta(seconds=next(clock)),
+        )
+        for p in (p1, p2, p3, p4, p5):
             p.start()
             self.addCleanup(p.stop)
 
@@ -199,6 +207,31 @@ class RetrainBase(unittest.TestCase):
 
 
 class TestRetrain(RetrainBase):
+    def test_prop_sample_features_use_the_requested_db(self):
+        from model.nfl.database import upsert_games
+        from model.nfl.prop_feature_store import NFLPropFeatureEngine
+        from model.nfl.prop_predictor import NFLPropPredictor
+
+        db_path = os.path.join(self.tmp, "other.db")
+        upsert_games([{"game_id": "g", "season": 2026, "week": 15, "gameday": "2026-12-15",
+                       "home_team": "KC", "away_team": "BUF"}], db_path=db_path)
+        used = []
+        real_fit = NFLPropFeatureEngine.fit_from_db
+
+        def fit(engine, db_path=None, **kw):
+            used.append(db_path)
+            return real_fit(engine, db_path=db_path, **kw)
+
+        rows = [{"game_id": "g", "player_id": "p", "position": "WR", "prop_type": "Receptions",
+                 "line": 3.5, "team": "KC", "opponent": "BUF", "season": 2026, "week": 15}]
+        missing = os.path.join(self.tmp, "missing-default.db")
+        with mock.patch("config.NFL_DATABASE_PATH", missing), \
+                mock.patch.object(NFLPropFeatureEngine, "fit_from_db", fit):
+            preds = retrain.predict_prop_sample(NFLPropPredictor(bundles={}), rows, db_path)
+        self.assertEqual(used, [db_path])
+        self.assertEqual(len(preds), 1)
+        self.assertFalse(os.path.exists(missing))
+
     def test_promote_path(self):
         before_protected = self.protected_hashes()
         report, code = self.run_it()

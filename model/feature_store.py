@@ -611,7 +611,7 @@ class PointInTimeTeamEngine:
             "games_last_7d": games_7d,
             "road_trip_len": road_trip_len,
             "home_stand_len": home_stand_len,
-            "season_progress": min(gp / 82.0, 1.0),
+            "season_progress": min(self.season_team_games.get(team, 0) / 82.0, 1.0),
         }
 
     def build_matchup_features(self, home, away, target_date_dt):

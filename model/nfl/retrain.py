@@ -490,7 +490,7 @@ def predict_prop_sample(predictor, rows, db_path=None):
     if hasattr(predictor, "price_rows"):
         import pandas as pd
 
-        scored = predictor.price_rows(pd.DataFrame(rows))
+        scored = predictor.price_rows(pd.DataFrame(rows), db_path=db_path)
         if hasattr(scored, "to_dict"):
             records = scored.to_dict(orient="records")
         else:

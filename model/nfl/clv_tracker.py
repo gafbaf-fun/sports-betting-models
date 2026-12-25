@@ -56,7 +56,7 @@ from model.nfl.espn_props import (  # noqa: E402
 )
 
 _FETCH_NFL_PLAYER_PROPS_ORIGINAL = fetch_nfl_player_props
-from model.nfl.key_numbers import devig_two_way  # noqa: E402
+from model.nfl.key_numbers import american_to_implied, devig_two_way  # noqa: E402
 from model.nfl.prop_predictor import predict_nfl_props  # noqa: E402
 from model.nfl.weekly_card import score_nfl_slate  # noqa: E402
 
@@ -459,9 +459,10 @@ def _prop_model_version(model_dir=None):
         candidates.append(os.path.join(str(model_dir), "props", "prop_metadata.json"))
         candidates.append(os.path.join(str(model_dir), "prop_metadata.json"))
     try:
-        from model.nfl import config as _nfl_config
+        import config as _config
 
-        candidates.append(os.path.join(str(_nfl_config.NFL_MODEL_DIR), "props", "prop_metadata.json"))
+        candidates.append(os.path.join(str(_config.NFL_MODEL_DIR), "props", "prop_metadata.json"))
+        candidates.append(os.path.join(str(_config.NFL_MODEL_DIR), "prop_metadata.json"))
     except Exception:
         pass
     for path in candidates:
@@ -1119,6 +1120,19 @@ def _bet_side(bet, home, away):
     return None
 
 
+def _bet_taken_prob(bet):
+    odds = _finite(bet.get("odds"))
+    if odds is not None:
+        try:
+            return float(american_to_implied(odds))
+        except ValueError:
+            pass
+    dec = _finite(bet.get("decimal_odds"))
+    if dec is not None and dec > 1.0:
+        return 1.0 / float(dec)
+    return None
+
+
 def _logged_bet_rows(bets, movement, snapshot_game_ids):
     rows = []
     for bet in bets:
@@ -1161,14 +1175,14 @@ def _logged_bet_rows(bets, movement, snapshot_game_ids):
             clv_points = _total_clv(side, open_line, close_line)
             clv_prob = None
         else:
-            open_devig = _finite(move.get("open_home_devig"))
+            taken_prob = _bet_taken_prob(bet)
             close_devig = _finite(move.get("close_home_devig"))
-            if open_devig is None or close_devig is None or side not in ("home", "away"):
+            if taken_prob is None or close_devig is None or side not in ("home", "away"):
                 continue
-            open_line = float(open_devig) if side == "home" else 1.0 - float(open_devig)
+            open_line = float(taken_prob)
             close_line = float(close_devig) if side == "home" else 1.0 - float(close_devig)
             clv_points = None
-            clv_prob = _ml_clv(side, open_devig, close_devig)
+            clv_prob = close_line - open_line
         value = clv_points if clv_points is not None else clv_prob
         if value is None:
             continue

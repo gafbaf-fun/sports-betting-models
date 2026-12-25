@@ -1492,6 +1492,7 @@ def _season_from_commence(commence_time):
 
 def _load_nfl_games_schedule(db_path=None):
     """Load ``nfl_games`` schedule rows strictly read-only (``?mode=ro``)."""
+    db_path = _default_db_path(db_path)
     if not db_path or db_path == ":memory:":
         return []
     path = str(db_path)
@@ -1779,8 +1780,9 @@ def fetch_odds_api_nfl_props(api_key=None, bookmakers=None, markets=None,
             f"{base}/sports/americanfootball_nfl/odds/",
             params=params_for(",".join(markets_list)),
         )
-    except Exception as exc:
-        print(f"  Warning: Odds API NFL props list fetch failed ({exc}); retrying for event ids")
+    except Exception:
+        # Request exceptions can carry the API key in URLs and nested errors.
+        print("  Warning: Odds API NFL props list fetch failed; retrying for event ids")
         try:
             # FREE events endpoint (apiKey only) for discovery -- saves
             # Odds API quota vs. a second /odds/?markets=h2h call.  Per-event
@@ -1789,8 +1791,8 @@ def fetch_odds_api_nfl_props(api_key=None, bookmakers=None, markets=None,
                 f"{base}/sports/americanfootball_nfl/events",
                 params={"apiKey": key},
             )
-        except Exception as exc2:
-            print(f"  Warning: Odds API NFL props fetch failed: {exc2}")
+        except Exception:
+            print("  Warning: Odds API NFL props event discovery failed")
             return _empty_frame(), ODDS_API_SOURCE_LABEL
 
     if isinstance(events, dict):
@@ -1834,8 +1836,8 @@ def fetch_odds_api_nfl_props(api_key=None, bookmakers=None, markets=None,
                     f"{base}/sports/americanfootball_nfl/events/{event_id}/odds/",
                     params=params_for(",".join(markets_list)),
                 )
-            except Exception as exc:
-                print(f"  Warning: Odds API props for event {event_id} failed: {exc}")
+            except Exception:
+                print("  Warning: Odds API NFL props event fetch failed")
                 continue
             if isinstance(payload, dict):
                 merged = dict(ev)

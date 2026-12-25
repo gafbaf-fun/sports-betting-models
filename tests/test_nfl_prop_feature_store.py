@@ -409,6 +409,30 @@ class TeammateInjuryTests(unittest.TestCase):
         self.assertEqual(rb1["teammate_carry_share_out"], 0.0)  # own share excluded
         self.assertEqual(rb1["player_is_questionable"], 0.0)
 
+    def test_dataframe_override_is_filtered_by_team(self):
+        rows = [
+            {"team": "KC", "player_id": "WR1_KC", "position": "WR", "status": "Out"},
+            {"team": "BUF", "player_id": "WR1_BUF", "position": "WR", "status": "Out"},
+            {"team": "MIA", "player_id": "RB1_MIA", "position": "RB", "status": "Out"},
+            {"team": "MIA", "player_id": "QB_KC", "position": "QB", "status": "Out"},
+        ]
+        frame = pd.DataFrame(rows)
+        expected = self._build("WR2_KC", "WR", {"KC": rows[:1]})
+        self.assertGreater(expected["teammate_target_share_out"], 0.20)
+        self.assertEqual(expected["team_prev_qb_out"], 0.0)
+        self.assertEqual(dict(self._build("WR2_KC", "WR", frame)), dict(expected))
+        slate = self.engine.build_slate_prop_features(
+            [{"game_id": "x", "player_id": "WR2_KC", "position": "WR",
+              "team": "KC", "opponent": "BUF"}],
+            game_meta_by_id={"x": self.meta}, injuries_by_team=frame)
+        for name in ("teammate_target_share_out", "teammate_carry_share_out", "team_prev_qb_out"):
+            self.assertEqual(slate.iloc[0][name], expected[name])
+        # A frame without a team column, or with a blank team, still applies as given.
+        for own in (frame.iloc[:1].drop(columns="team"), frame.iloc[:1].assign(team=np.nan)):
+            self.assertEqual(dict(self._build("WR2_KC", "WR", own)), dict(expected))
+        self.assertEqual(dict(self._build("WR2_KC", "WR", frame.iloc[:0])),
+                         dict(self._build("WR2_KC", "WR", {"KC": []})))
+
     def test_team_prev_qb_out(self):
         injuries = {"KC": [{"player_id": "QB_KC", "position": "QB", "status": "Out"}]}
         same_qb = self._build("WR2_KC", "WR", injuries)
@@ -721,6 +745,47 @@ class AuditRegressionTests(unittest.TestCase):
         same_week_cached = [k for k in engine._injury_cache
                             if isinstance(k, tuple) and len(k) == 4]
         self.assertEqual(same_week_cached, [])
+
+    def test_week_without_season_uses_last_recorded_season(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "synthetic.db")
+            _build_synthetic_db(db_path)
+            engine = NFLPropFeatureEngine().fit_from_db(db_path)
+        self.assertIsNotNone(engine._last_recorded)
+        last_season = engine._last_recorded[0]
+        full = {"season": last_season, "week": 7, "home_team": "KC", "away_team": "BUF"}
+        expected = engine.build_player_prop_features("WR1_KC", "KC", "BUF", full, position="WR")
+        for extra in ({}, {"season": None}):
+            meta = {"week": 7, "home_team": "KC", "away_team": "BUF", **extra}
+            with self.subTest(meta=meta):
+                got = engine.build_player_prop_features("WR1_KC", "KC", "BUF", meta, position="WR")
+                self.assertEqual(dict(got), dict(expected))
+                slate = engine.build_slate_prop_features(
+                    [{"game_id": "x", "player_id": "WR1_KC", "position": "WR",
+                      "team": "KC", "opponent": "BUF"}], {"x": meta})
+                self.assertEqual(slate.iloc[0]["is_home"], 1.0)
+
+    def test_one_sided_game_meta_fills_the_missing_team(self):
+        engine = NFLPropFeatureEngine()
+        base = {"season": 2025, "week": 5, "total_line": 44.0,
+                "home_rest": 10, "away_rest": 6}
+        full = dict(base, home_team="KC", away_team="BUF", spread_line=-3.0)
+        for team, opponent, team_spread in (("KC", "BUF", -3.0), ("BUF", "KC", 3.0)):
+            expected = engine.build_player_prop_features("p", team, opponent, full, position="WR")
+            self.assertEqual(expected["is_home"], 1.0 if team == "KC" else 0.0)
+            for side in ({"home_team": "KC"}, {"away_team": "BUF"}):
+                for spread in ({"spread_line": -3.0}, {"team_spread": team_spread}):
+                    meta = dict(base, **side, **spread)
+                    with self.subTest(team=team, meta=meta):
+                        game = engine._merge_game(team, opponent, meta, None)
+                        self.assertEqual((game["home_team"], game["away_team"]), ("KC", "BUF"))
+                        got = engine.build_player_prop_features(
+                            "p", team, opponent, meta, position="WR")
+                        self.assertEqual(dict(got), dict(expected))
+        # Only the away side is known and it is the player's own team.
+        away = engine.build_player_prop_features(
+            "p", "BUF", None, dict(base, away_team="BUF", spread_line=-3.0), position="WR")
+        self.assertEqual((away["is_home"], away["team_spread"], away["rest_days"]), (0.0, 3.0, 6.0))
 
     def test_record_week_filters_incomplete_games(self):
         engine = NFLPropFeatureEngine()

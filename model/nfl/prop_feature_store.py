@@ -1536,7 +1536,7 @@ class NFLPropFeatureEngine:
         if override is None:
             return []
         if isinstance(override, pd.DataFrame):
-            return override.to_dict(orient="records") if not override.empty else []
+            override = override.to_dict(orient="records")
         if isinstance(override, dict):
             # Single injury row.
             if any(k in override for k in ("player_name", "player", "report_status", "status")) and "player_id" in override or (
@@ -1798,6 +1798,19 @@ class NFLPropFeatureEngine:
                 if _none_if_nan(source.get(precip_key)) is not None:
                     game["_is_precip_meta"] = source.get(precip_key)
 
+        game["home_team"] = _norm_team(game.get("home_team"))
+        game["away_team"] = _norm_team(game.get("away_team"))
+        if game["home_team"] is None and game["away_team"] is None:
+            if team is not None and opponent is not None:
+                game["home_team"] = team
+                game["away_team"] = opponent
+        elif game["home_team"] is None and team is not None:
+            other = team if opponent in (None, game["away_team"]) else opponent
+            game["home_team"] = other if other != game["away_team"] else None
+        elif game["away_team"] is None and opponent is not None:
+            other = team if opponent == game["home_team"] else opponent
+            game["away_team"] = other if other != game["home_team"] else None
+
         # team_spread meta -> home spread_line (only when no spread known).
         if game.get("spread_line") is None and game.get("_team_spread_meta") is not None:
             home = _norm_team(game.get("home_team"))
@@ -1809,8 +1822,6 @@ class NFLPropFeatureEngine:
             ts = float(game["_team_spread_meta"])
             game["spread_line"] = ts if team_is_home else -ts
 
-        game["home_team"] = _norm_team(game.get("home_team"))
-        game["away_team"] = _norm_team(game.get("away_team"))
         season = _finite(game.get("season"))
         week = _finite(game.get("week"))
         if season is None or week is None:
@@ -1818,8 +1829,8 @@ class NFLPropFeatureEngine:
                 ls, lw = self._last_recorded
                 if season is None:
                     season = float(ls)
+                    game["season"] = int(ls)
                     if week is None:
-                        game["season"] = int(ls)
                         game["week"] = int(lw) + 1
                 if week is None and _finite(game.get("season")) is not None:
                     game["week"] = int(lw) + 1 if int(game["season"]) == int(ls) else 1
@@ -1831,15 +1842,6 @@ class NFLPropFeatureEngine:
         else:
             game["season"] = int(season)
             game["week"] = int(week)
-
-        if game["home_team"] is None and game["away_team"] is None:
-            if team is not None and opponent is not None:
-                game["home_team"] = team
-                game["away_team"] = opponent
-        elif game["home_team"] is None and game["away_team"] is not None and team is not None:
-            game["home_team"] = opponent if opponent is not None else team
-        elif game["away_team"] is None and game["home_team"] is not None and opponent is not None:
-            game["away_team"] = opponent
 
         for key in ("home_qb_id", "away_qb_id", "home_qb_name", "away_qb_name",
                     "roof", "location", "game_type", "gameday", "gametime", "game_id"):
@@ -1906,6 +1908,8 @@ class NFLPropFeatureEngine:
 
         if home_team is not None and team_norm is not None:
             is_home = home_team == team_norm
+        elif away_team is not None and away_team == team_norm:
+            is_home = False
         elif game.get("_meta_is_home") is not None:
             is_home = bool(game["_meta_is_home"])
         else:

@@ -68,7 +68,7 @@ _TABLE_DDLS = (
     )""",
     """CREATE TABLE IF NOT EXISTS bet_outcomes (
         id INTEGER PRIMARY KEY AUTOINCREMENT, bet_type TEXT, game_id TEXT,
-        team_or_player TEXT, prediction TEXT, odds REAL, model_prob REAL,
+        game_date DATE, team_or_player TEXT, prediction TEXT, odds REAL, model_prob REAL,
         expected_value REAL, actual_result TEXT, correct BOOLEAN, profit_loss REAL,
         placed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, resolved_at TIMESTAMP,
         ev_threshold REAL, prop_type TEXT, line REAL
@@ -86,7 +86,7 @@ _TABLE_DDLS = (
     )""",
     """CREATE TABLE IF NOT EXISTS user_bets (
         id INTEGER PRIMARY KEY AUTOINCREMENT, bet_type TEXT, game_id TEXT,
-        team_or_player TEXT, prop_type TEXT, line REAL, prediction TEXT, stake REAL,
+        game_date DATE, team_or_player TEXT, prop_type TEXT, line REAL, prediction TEXT, stake REAL,
         odds REAL, model_prob REAL, model_ev REAL, actual_result TEXT, profit_loss REAL,
         closing_odds REAL, closing_implied_prob REAL, clv REAL,
         sport TEXT DEFAULT 'nba',
@@ -149,12 +149,14 @@ def create_tables(conn):
     for ddl in _TABLE_DDLS:
         cursor.execute(ddl)
 
-    # Migrations for older databases missing prop_type / line on bet_outcomes
+    # Migrations for older databases missing prop_type / line / game_date on bet_outcomes
     existing_cols = {r[1] for r in cursor.execute("PRAGMA table_info(bet_outcomes)").fetchall()}
     if "prop_type" not in existing_cols:
         cursor.execute("ALTER TABLE bet_outcomes ADD COLUMN prop_type TEXT")
     if "line" not in existing_cols:
         cursor.execute("ALTER TABLE bet_outcomes ADD COLUMN line REAL")
+    if "game_date" not in existing_cols:
+        cursor.execute("ALTER TABLE bet_outcomes ADD COLUMN game_date DATE")
 
     # Migrations for CLV tracking on user_bets
     user_bet_cols = {r[1] for r in cursor.execute("PRAGMA table_info(user_bets)").fetchall()}
@@ -163,6 +165,7 @@ def create_tables(conn):
         ("closing_implied_prob", "REAL"),
         ("clv", "REAL"),
         ("sport", "TEXT DEFAULT 'nba'"),
+        ("game_date", "DATE"),
     ):
         if clv_col not in user_bet_cols:
             try:
@@ -447,11 +450,12 @@ def save_bet_outcome(bet_data, conn=None):
             return
         c.execute(
             """INSERT INTO bet_outcomes
-               (bet_type, game_id, team_or_player, prediction, odds, model_prob,
+               (bet_type, game_id, game_date, team_or_player, prediction, odds, model_prob,
                 expected_value, ev_threshold, prop_type, line, placed_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                bet_type, bet_data.get("game_id"), bet_data.get("team_or_player"),
+                bet_type, bet_data.get("game_id"), bet_data.get("game_date"),
+                bet_data.get("team_or_player"),
                 bet_data.get("prediction"), bet_data.get("odds"), bet_data.get("model_prob"),
                 bet_data.get("expected_value"), bet_data.get("ev_threshold", 0.10),
                 bet_data.get("prop_type"), bet_data.get("line"), datetime.now(),
@@ -717,11 +721,12 @@ def save_user_bet(bet_data, conn=None):
     with _db_session(conn) as c:
         c.execute(
             """INSERT INTO user_bets
-               (bet_type, game_id, team_or_player, prop_type, line, prediction,
+               (bet_type, game_id, game_date, team_or_player, prop_type, line, prediction,
                 stake, odds, model_prob, model_ev, sport, placed_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 bet_data.get("bet_type"), bet_data.get("game_id"),
+                bet_data.get("game_date"),
                 bet_data.get("team_or_player"), bet_data.get("prop_type"),
                 bet_data.get("line"), bet_data.get("prediction"),
                 bet_data.get("stake"), bet_data.get("odds"),

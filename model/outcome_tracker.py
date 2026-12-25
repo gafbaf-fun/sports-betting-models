@@ -24,12 +24,42 @@ from model.database import (
 from model.utils import calculate_bet_profit, format_odds, normalize_player_name
 
 
-def _find_team_game_result(conn, team, placed_at, game_id=None, check_game_id_first=False):
-    """Look up the first completed game for team on or after placed_at."""
-    if check_game_id_first and game_id:
-        res = get_game_result(game_id, conn)
+def _clean_text(value):
+    if value is None or (isinstance(value, float) and value != value):
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _find_team_game_result(conn, team, placed_at, game_id=None, check_game_id_first=True, game_date=None):
+    """Look up the completed game for team matching its game_id or game_date.
+
+    Falls back to the first completed game on or after placed_at only for older
+    rows saved without a game_date (and without an unfinished ESPN game_id).
+    """
+    gid = _clean_text(game_id)
+    gdate = _clean_text(game_date)
+    if gdate:
+        gdate = gdate[:10]
+
+    if check_game_id_first and gid:
+        res = get_game_result(gid, conn)
         if res is not None:
-            return res
+            return res if res.get("winner") is not None else None
+        if not gdate and gid.startswith("espn_"):
+            return None
+
+    if gdate:
+        cur = conn.execute(
+            """SELECT * FROM game_results
+               WHERE (home_team = ? OR away_team = ?) AND winner IS NOT NULL
+                 AND DATE(game_date) = DATE(?)
+               ORDER BY game_date ASC LIMIT 1""",
+            (team, team, gdate),
+        )
+        row = cur.fetchone()
+        return dict(zip([d[0] for d in cur.description], row)) if row else None
+
     cur = conn.execute(
         """SELECT * FROM game_results
            WHERE (home_team = ? OR away_team = ?) AND winner IS NOT NULL
@@ -76,7 +106,8 @@ def _evaluate_bet(bet, conn, player_stats_index, is_user=False):
 
     if bet_type == "moneyline":
         result = _find_team_game_result(
-            conn, team_or_player, placed_at, game_id=bet.get("game_id"), check_game_id_first=is_user
+            conn, team_or_player, placed_at,
+            game_id=bet.get("game_id"), check_game_id_first=True, game_date=bet.get("game_date"),
         )
         if result is None:
             return None
@@ -90,7 +121,8 @@ def _evaluate_bet(bet, conn, player_stats_index, is_user=False):
 
     if bet_type == "spread":
         result = _find_team_game_result(
-            conn, team_or_player, placed_at, game_id=bet.get("game_id"), check_game_id_first=is_user
+            conn, team_or_player, placed_at,
+            game_id=bet.get("game_id"), check_game_id_first=True, game_date=bet.get("game_date"),
         )
         if result is None:
             return None
@@ -103,15 +135,23 @@ def _evaluate_bet(bet, conn, player_stats_index, is_user=False):
         stat_col = PROP_TO_STAT.get(bet.get("prop_type", "Points"), "pts")
         line = bet.get("line") or 0
         norm = normalize_player_name(team_or_player)
-        last_name = norm.split()[-1] if norm else ""
-        if not last_name:
+        if not norm:
             return None
-        stat_row = next(
-            (row for gdate, db_norm, row in player_stats_index if gdate >= placed_date and last_name in db_norm),
-            None,
-        )
-        if stat_row is None:
+        # Use the bet's own game when it is known. Rows saved without an ESPN id
+        # or a date fall back to the player's first box score since placement.
+        gid = _clean_text(bet.get("game_id")) or ""
+        gdate = (_clean_text(bet.get("game_date")) or "")[:10]
+        own_game = bool(gdate) or gid.startswith("espn_")
+        matches = [
+            (row_date, row) for row_date, db_norm, row in player_stats_index
+            if db_norm == norm and (
+                (str(row.get("game_id")) == gid or row_date == gdate) if own_game else row_date >= placed_date
+            )
+        ]
+        # Two same-named players on that date can't be told apart: leave it pending.
+        if not matches or len({r.get("team") for d, r in matches if d == matches[0][0]}) > 1:
             return None
+        stat_row = matches[0][1]
         actual = stat_row.get(stat_col, 0) or 0
         if prediction == "over":
             return actual > line

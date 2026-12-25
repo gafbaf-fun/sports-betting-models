@@ -308,7 +308,25 @@ def _download_atomic(url, dest):
     try:
         req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
         with urllib.request.urlopen(req, timeout=180) as resp, open(tmp, "wb") as out:
-            shutil.copyfileobj(resp, out, length=1024 * 1024)
+            headers = getattr(resp, "headers", None)
+            raw_len = (headers.get("Content-Length") or headers.get("content-length")) if headers is not None else None
+            expected_len = None
+            if raw_len is not None:
+                try:
+                    parsed_len = int(str(raw_len).strip())
+                    if parsed_len >= 0:
+                        expected_len = parsed_len
+                except (TypeError, ValueError):
+                    expected_len = None
+            bytes_read = 0
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                bytes_read += len(chunk)
+        if expected_len is not None and bytes_read != expected_len:
+            raise OSError(f"Incomplete download from {url}: got {bytes_read} of {expected_len} bytes")
         if not _nonempty(tmp):
             raise OSError(f"Downloaded empty file from {url}")
         os.replace(tmp, dest)

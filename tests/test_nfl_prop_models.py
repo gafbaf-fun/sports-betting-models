@@ -534,6 +534,79 @@ class TestSyntheticTrainer(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # Walk-forward zero leakage
 # ---------------------------------------------------------------------------
+
+    def test_qb_fix_finds_stored_game_by_teams_and_week(self):
+        from model.nfl.prop_feature_store import NFLPropFeatureEngine
+
+        stored = {"game_id": "2026_14_NE_MIN", "season": 2026, "week": 14,
+                  "home_team": "MIN", "away_team": "NE",
+                  "home_qb_id": "qb-min", "away_qb_id": "qb-ne"}
+        week = {"season": 2026, "week": 14}
+        teams = {"home_team": "MIN", "away_team": "NE"}
+        predictor = NFLPropPredictor(bundles=self.trainer.bundles)
+
+        def starts(row, meta, stored_game):
+            engine = NFLPropFeatureEngine()
+            engine._games_by_id = {stored["game_id"]: stored_game}
+            engine._games_by_key = {(2026, 14, "MIN", "NE"): stored_game}
+            props = pd.DataFrame([dict({
+                "prop_type": prop_type, "line": 0.5, "over_price": -110.0, "under_price": -110.0,
+                "odds_estimated": False, "over_only": False, "position": "QB", "player_id": pid,
+                "player_name": pid, "team": "MIN", "opponent": "NE"}, **row)
+                for prop_type in ("Passing Yards", "Passing TDs") for pid in ("qb-min", "qb-backup")])
+            out = predict_nfl_props(props, game_meta_by_id=meta, predictor=predictor,
+                                    feature_engine=engine)
+            return out["is_starting_qb"].tolist()
+
+        cases = (
+            (dict(week, **teams), {}),                                   # no game_id at all
+            (dict(week, game_id="401873109", **teams), {}),              # ESPN id
+            (dict(week, game_id="401873109"), {}),                       # player's teams only
+            ({"game_id": "401873109"}, {"401873109": dict(week, **teams)}),
+            ({"game_id": "401873109"}, {"401873109": dict(week, home="MIN", away="NE")}),
+            ({"espn_event_id": "401873109"}, {"401873109": {"game_id": "2026_14_NE_MIN"}}),
+        )
+        for row, meta in cases:
+            with self.subTest(row=row, meta=meta):
+                self.assertEqual(starts(row, meta, stored), [1.0, 0.0, 1.0, 0.0])
+        # A stored game with no QB listed still gets the live starter fix.
+        unlisted = dict(stored, home_qb_id=None)
+        self.assertEqual(starts(cases[1][0], {}, unlisted), [1.0] * 4)
+    def test_qb_fix_sets_elig_passing_for_low_volume_first_start(self):
+        class _LowVolQBEngine(_StubEngine):
+            def build_slate_prop_features(self, props_df, **kwargs):
+                out = super().build_slate_prop_features(props_df, **kwargs)
+                out["prior_games"] = 3.0
+                out["attempts_ewma8"] = 4.0
+                out["elig_passing"] = 0
+                return out
+        predictor = NFLPropPredictor(bundles=self.trainer.bundles)
+        props = pd.DataFrame([
+            {"game_id": "g1", "prop_type": "Passing Yards", "line": 120.5,
+             "over_price": -110.0, "under_price": -110.0, "odds_estimated": False,
+             "over_only": False, "position": "QB", "player_id": "qb-backup-first-start",
+             "player_name": "Backup Starter", "team": "MIN", "opponent": "NE"},
+            {"game_id": "g1", "prop_type": "Passing TDs", "line": 0.5,
+             "over_price": -110.0, "under_price": -110.0, "odds_estimated": False,
+             "over_only": False, "position": "QB", "player_id": "qb-backup-first-start",
+             "player_name": "Backup Starter", "team": "MIN", "opponent": "NE"},
+        ])
+        with mock.patch("model.nfl.prop_predictor._load_backtest_verdicts",
+                        return_value={"Passing Yards": "GO-LIVE", "Passing TDs": "GO-LIVE"}):
+            out = predict_nfl_props(
+                props,
+                game_meta_by_id={"g1": {"home_team": "MIN", "away_team": "NE"}},
+                predictor=predictor,
+                feature_engine=_LowVolQBEngine(),
+            )
+        for i in (0, 1):
+            self.assertEqual(float(out.iloc[i]["is_starting_qb"]), 1.0)
+            self.assertEqual(float(out.iloc[i]["elig_passing"]), 1.0)
+            self.assertTrue(bool(out.iloc[i]["in_training_population"]))
+            self.assertIsNotNone(out.iloc[i]["best_side"])
+            self.assertGreater(float(out.iloc[i]["kelly_stake_frac"]), 0.0)
+
+
 class TestWalkForwardNoLeakage(unittest.TestCase):
     def test_fold_trainer_sees_only_prior_seasons(self):
         from model.nfl.prop_backtest import run_prop_backtest_on_frame
@@ -792,6 +865,66 @@ class TestAuditRegressions(unittest.TestCase):
         # n_real_settled alone no longer opens the gate.
         r = dict(real_ok, n_real_settled=99, n_decided_bets=10, n_distinct_bet_games=10, p_value=0.001)
         self.assertNotEqual(_verdict(overall, r, prop_type="Rushing Yards")[0], "GO-LIVE")
+
+    def test_real_line_roi_penalizes_related_bets(self):
+        from model.nfl.prop_backtest import _real_line_roi, _verdict
+
+        snaps, actual, specs = [], {}, {}
+        for i in range(30):
+            game, player = f"g{i}", f"p{i}"
+            snaps.append(dict(game_id=game, player_id=player, season=2024,
+                              prop_type="Anytime TD", line=0.5, over_price=100, odds_estimated=0))
+            actual[game, player] = {"y_anytime_td": 1}
+            specs[2024, game, player, "Anytime TD"] = {"distribution": "binary_td", "p_anytime": 0.9}
+        def evaluate(rows):
+            return _real_line_roi(pd.DataFrame(rows), "Anytime TD", actual, specs)
+
+        self.assertAlmostEqual(evaluate(snaps)["p_value"], 0.5 ** 30, places=14)
+        alt = dict(snaps[0], line=0.25, is_alternate=1)
+        with self.subTest("alternate"):
+            roi = evaluate(snaps + [alt])
+            self.assertEqual(roi["n_decided_bets"], 31)
+            self.assertEqual(roi["flat_profit_units"], 31.0)
+            # The extra bet in g0 won along with the first: it must not add evidence.
+            self.assertGreater(roi["related_bet_penalty"], 1.0)
+            self.assertGreaterEqual(roi["p_value"], 0.5 ** 30)
+            self.assertTrue(_verdict({}, roi)[2]["binomial_p_lt_0.05"])
+        with self.subTest("two players"):
+            snaps[-1]["game_id"] = "g0"
+            actual["g0", "p29"] = actual["g29", "p29"]
+            specs[2024, "g0", "p29", "Anytime TD"] = specs[2024, "g29", "p29", "Anytime TD"]
+            roi = evaluate(snaps)
+            self.assertEqual(roi["n_distinct_bet_games"], 29)
+            self.assertEqual(roi["n_distinct_settled_games"], 29)
+            self.assertEqual(roi["n_real_settled"], 30)
+            self.assertFalse(_verdict({}, roi)[2]["n_distinct_bet_games_ge_30"])
+
+    def test_related_bet_penalty_range(self):
+        from model.nfl.prop_backtest import _real_line_roi, _related_bet_penalty
+
+        self.assertEqual(_related_bet_penalty({}), 1.0)
+        self.assertEqual(_related_bet_penalty({"a": [0.5], "b": [-0.5]}), 1.0)
+        self.assertEqual(_related_bet_penalty({"a": [0.5, -0.5]}), 1.0)  # offsetting bets earn no bonus
+        self.assertEqual(_related_bet_penalty({"a": [0.5] * 4, "b": [-0.5] * 4}), 4.0)
+
+        def evaluate(won):  # won[game][player]: 40 games, 3 even-money overs each
+            snaps, actual, specs = [], {}, {}
+            for g, results in enumerate(won):
+                for p, hit in enumerate(results):
+                    game, player = f"g{g}", f"p{g}_{p}"
+                    snaps.append(dict(game_id=game, player_id=player, season=2024,
+                                      prop_type="Anytime TD", line=0.5, over_price=100, odds_estimated=0))
+                    actual[game, player] = {"y_anytime_td": int(hit)}
+                    specs[2024, game, player, "Anytime TD"] = {"distribution": "binary_td", "p_anytime": 0.9}
+            return _real_line_roi(pd.DataFrame(snaps), "Anytime TD", actual, specs)
+
+        together = evaluate([[g < 24] * 3 for g in range(40)])  # 72-48, each game all or nothing
+        mixed = evaluate([[(g * 3 + p) % 5 < 3 for p in range(3)] for g in range(40)])  # 72-48, spread out
+        self.assertEqual((together["record"], mixed["record"]), ("72-48-0", "72-48-0"))
+        self.assertAlmostEqual(together["related_bet_penalty"], 3.0)
+        self.assertGreater(together["p_value"], 0.05)
+        self.assertAlmostEqual(mixed["related_bet_penalty"], 1.0)
+        self.assertLess(mixed["p_value"], 0.05)
 
     def test_real_line_roi_dedup_valid_prices_distinct(self):
         from model.nfl.prop_backtest import _real_line_roi

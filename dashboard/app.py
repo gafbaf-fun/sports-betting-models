@@ -193,6 +193,7 @@ def show_bet_dialog(bet_info):
             save_user_bet({
                 "bet_type": bet_info.get("bet_type", "moneyline"),
                 "game_id": bet_info.get("game_id"),
+                "game_date": bet_info.get("game_date"),
                 "team_or_player": bet_info.get("team_or_player"),
                 "prop_type": bet_info.get("prop_type"),
                 "line": bet_info.get("line"),
@@ -343,7 +344,8 @@ def _render_recommended_column(title, tag_html, caption, df, bet_type, key_prefi
             if st.button("➕ Add", key=f"add_{key_prefix}_{bet['team']}_{idx}", width="stretch"):
                 show_bet_dialog({
                     "bet_type": bet_type,
-                    "game_id": None,
+                    "game_id": bet.get("game_id"),
+                    "game_date": bet.get("game_date"),
                     "team_or_player": bet["team"],
                     "prop_type": None,
                     "line": bet.get("line"),
@@ -454,6 +456,7 @@ def _compute_team_predictions(team_stats, odds_df):
                                         ("Away", "away", pred["away_team"], pred["home_team"])):
             if pred[f"{prefix}_ev"] >= ml_thr:
                 ev_bets.append({
+                    "game_id": pred["game_id"], "game_date": pred["game_date"],
                     "team": team, "opponent": opp, "side": side, "bet_type": "moneyline",
                     "odds": pred[f"{prefix}_odds"], "model_prob": pred[f"{prefix}_win_prob"],
                     "market_prob": pred[f"{prefix}_market_prob"], "edge": pred[f"{prefix}_edge"],
@@ -465,6 +468,7 @@ def _compute_team_predictions(team_stats, odds_df):
                 sp_odds = pred[f"{prefix}_spread_odds"]
                 sp_prob = pred[f"{prefix}_cover_prob"]
                 spread_ev_bets.append({
+                    "game_id": pred["game_id"], "game_date": pred["game_date"],
                     "team": team, "opponent": opp, "side": side, "bet_type": "spread",
                     "odds": sp_odds, "model_prob": sp_prob, "edge": pred[f"{prefix}_spread_edge"],
                     "ev": sp_ev, "kelly": calculate_kelly_criterion(sp_prob, sp_odds),
@@ -1519,12 +1523,14 @@ def page_player_props():
                                 for a in alt_reviews[:3]
                             )
                         )
-                    if not main_reviewed and st.button(
+                    if not main_reviewed and rec in ("OVER", "UNDER") and st.button(
                         "➕ Add to My Bets", key=f"add_prop_{prop['player_name']}_{prop['prop_type']}_{idx}",
                         type="primary",
                     ):
                         show_bet_dialog({
-                            "bet_type": "player_prop", "game_id": None,
+                            "bet_type": "player_prop",
+                            "game_id": prop.get("game_id"),
+                            "game_date": prop.get("game_date"),
                             "team_or_player": prop["player_name"], "prop_type": prop["prop_type"],
                             "line": prop["line"], "prediction": rec.lower(),
                             "odds": prop["over_odds"] if rec == "OVER" else prop["under_odds"],

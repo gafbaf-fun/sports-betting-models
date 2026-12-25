@@ -101,9 +101,15 @@ def _update_nba_calibration():
     """Update probability-bin calibration factors from prediction_outcomes."""
     conn = get_connection()
     try:
-        df = pd.read_sql_query("SELECT model_prob, correct FROM prediction_outcomes WHERE correct IS NOT NULL", conn)
+        # model_prob is the home team's win probability, so compare it with home wins.
+        # `correct` says whether the predicted winner won, which is the opposite below 50%.
+        df = pd.read_sql_query(
+            """SELECT model_prob, actual_winner = home_team AS home_won
+               FROM prediction_outcomes WHERE correct IS NOT NULL""",
+            conn,
+        )
         if not df.empty:
-            calculate_prob_bin_factors(df, prob_col="model_prob", outcome_col="correct", conn=conn)
+            calculate_prob_bin_factors(df, prob_col="model_prob", outcome_col="home_won", conn=conn)
     finally:
         conn.close()
 

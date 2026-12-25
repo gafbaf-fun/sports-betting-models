@@ -9,6 +9,7 @@ wildly far from the close.
 import json
 import math
 import os
+import sqlite3
 import sys
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -64,6 +65,53 @@ _STATUS = {
     "pup": "Injured Reserve",
 }
 _PREDICTORS = {}
+_MODEL_FILES = (
+    "nfl_signal_a.joblib",
+    "nfl_signal_b.joblib",
+    "nfl_signal_a_metadata.json",
+    "nfl_signal_b_metadata.json",
+)
+
+
+def _file_sig(path):
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
+def _model_dir_sig(model_dir):
+    return tuple(_file_sig(os.path.join(model_dir, name)) for name in _MODEL_FILES)
+
+
+def _db_sig(db_path):
+    file_sigs = (_file_sig(db_path), _file_sig(db_path + "-wal"))
+    if not db_path or not os.path.exists(db_path):
+        return (file_sigs, None)
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn.execute("PRAGMA query_only=ON")
+        try:
+            games = conn.execute(
+                "SELECT COUNT(*), COUNT(home_score), "
+                "SUM(COALESCE(home_score, 0) + COALESCE(away_score, 0)), MAX(updated_at) "
+                "FROM nfl_games"
+            ).fetchone()
+            team_stats = conn.execute(
+                "SELECT COUNT(*), MAX(updated_at) FROM nfl_team_week_stats"
+            ).fetchone()
+            qb_stats = conn.execute(
+                "SELECT COUNT(*), MAX(updated_at) FROM nfl_qb_week_stats"
+            ).fetchone()
+            injuries = conn.execute(
+                "SELECT COUNT(*), MAX(date_modified) FROM nfl_injuries"
+            ).fetchone()
+            return (file_sigs, (games, team_stats, qb_stats, injuries))
+        finally:
+            conn.close()
+    except Exception:
+        return (file_sigs, None)
 
 
 def fractional_kelly(p_win, p_loss, american_odds, fraction=0.25, max_full_kelly=0.25):
@@ -456,6 +504,8 @@ class NFLPredictor:
                 break
         self.engine = None
         self._engine_key = None
+        self._engine_db_sig = None
+        self._model_sig = _model_dir_sig(self.model_dir)
 
     def _engine_through(self, season, week):
         season = int(season)
@@ -464,11 +514,13 @@ class NFLPredictor:
             through = (season, 0)
         else:
             through = (season, week - 1)
-        if self.engine is None or self._engine_key != through:
+        db_sig = _db_sig(self.db_path)
+        if self.engine is None or self._engine_key != through or self._engine_db_sig != db_sig:
             self.engine = NFLFeatureEngine().fit_from_db(
                 self.db_path, through_season=through[0], through_week=through[1],
             )
             self._engine_key = through
+            self._engine_db_sig = db_sig
         return self.engine
 
     def predict_game(
@@ -534,8 +586,12 @@ def get_nfl_predictor(db_path=None, model_dir=None):
     db_key = os.path.abspath(db_path or config.NFL_DATABASE_PATH)
     model_key = os.path.abspath(model_dir or config.NFL_MODEL_DIR)
     key = (db_key, model_key)
-    if key not in _PREDICTORS:
-        _PREDICTORS[key] = NFLPredictor(db_path=db_key, model_dir=model_key)
+    model_sig = _model_dir_sig(model_key)
+    cached = _PREDICTORS.get(key)
+    if cached is None or getattr(cached, "_model_sig", None) != model_sig:
+        predictor = NFLPredictor(db_path=db_key, model_dir=model_key)
+        predictor._model_sig = model_sig
+        _PREDICTORS[key] = predictor
     return _PREDICTORS[key]
 
 

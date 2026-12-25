@@ -385,6 +385,80 @@ app.page_player_props()
             # No Add button for a reviewed main line.
             self.assertNotIn("➕ Add to My Bets", [str(b.label) for b in at.button])
 
+    def test_pass_main_with_ev_alternate_has_no_add_button(self):
+        try:
+            from streamlit.testing.v1 import AppTest
+        except Exception as e:  # pragma: no cover
+            self.skipTest(f"AppTest unavailable: {e}")
+
+        with tempfile.TemporaryDirectory() as td:
+            script_path = os.path.join(td, "pass_main_script.py")
+            script = f"""
+import sys
+sys.path.insert(0, {REPO!r})
+
+import pandas as pd
+import dashboard.app as app
+import model.predictor as predictor_mod
+
+app._get_active_sport = lambda: "nba"
+app.has_tipped_off = lambda _t: False
+app.load_slate_injuries = lambda: {{}}
+app.get_player_injury_status = lambda *a, **k: None
+
+PROPS = pd.DataFrame([
+    {{
+        "game_id": "g1", "player_name": "Pass Main Player", "team": "AAA", "prop_type": "Points",
+        "line": 20.5, "over_price": -110, "under_price": -110,
+        "commence_time": "2026-12-16T00:00:00Z", "home_team": "AAA", "away_team": "BBB",
+        "alternates": [
+            {{"line": 22.5, "over_price": -110, "under_price": -110}},
+        ],
+    }},
+])
+app.load_player_props_data = lambda: (PROPS, pd.DataFrame(), pd.DataFrame(), "ESPN Free")
+
+class StubPredictor:
+    def load_player_stats(self, df):
+        pass
+
+predictor_mod.PlayerStatPredictor = StubPredictor
+
+PREDS = {{
+    ("Pass Main Player", 20.5): (0.50, 0.50),
+    ("Pass Main Player", 22.5): (0.69, 0.31),
+}}
+
+def fake_predict(player_name=None, prop_type=None, line=None, **kwargs):
+    key = (player_name, float(line))
+    if key not in PREDS:
+        return None
+    over, under = PREDS[key]
+    return {{
+        "player_name": player_name, "prop_type": prop_type, "line": line,
+        "predicted_value": float(line) + 1.5, "over_prob": over, "under_prob": under,
+        "over_odds": -110, "under_odds": -110, "over_market_prob": 110 / 210,
+        "under_market_prob": 110 / 210, "over_ev": 0.0, "under_ev": 0.0,
+        "recommendation": "PASS", "best_ev": 0.0, "best_odds": -110, "edge": 0.0,
+        "method": "stub",
+    }}
+
+predictor_mod.predict_player_prop = fake_predict
+
+app.page_player_props()
+"""
+            with open(script_path, "w", encoding="utf-8") as handle:
+                handle.write(script)
+            at = _run_props_page(AppTest, script_path)
+            self.assertEqual([str(e.value) for e in at.exception], [])
+            text = _all_text(at)
+
+            # Card is admitted for its clean +EV alternate, but the PASS main line
+            # must not offer an Add button that would log prediction='pass'.
+            self.assertIn("#1 Pass Main Player", text)
+            self.assertIn("📈 **+EV Alt:** OVER 22.5 @ -110 | Estimate: 59.5%", text)
+            self.assertNotIn("➕ Add to My Bets", [str(b.label) for b in at.button])
+
 
 if __name__ == "__main__":
     unittest.main()

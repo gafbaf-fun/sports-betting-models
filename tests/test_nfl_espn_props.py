@@ -428,7 +428,7 @@ class TestFetchEspnNflProps(unittest.TestCase):
                  patch.object(m, "_fetch_prop_items", return_value={"401873109": self._items()}):
                 df, _ = m.fetch_espn_nfl_props(
                     season=2026, week=14, season_type=2,
-                    event_ids=["401873109"], db_path=db, save_snapshots=True,
+                    event_ids=["401873109"], db_path=db, save_snapshots=True, now=NOW,
                 )
             self.assertFalse(df.empty)
             saved = load_prop_snapshots(db_path=db)
@@ -601,7 +601,7 @@ class TestUnifiedFetch(unittest.TestCase):
             db = os.path.join(tmp, "nfl.db")
             with patch.object(m, "fetch_espn_nfl_props", return_value=(frame, "ESPN Free")) as espn_fetch:
                 df, label = m.fetch_nfl_player_props(
-                    source="espn", save_snapshots=True, db_path=db,
+                    source="espn", save_snapshots=True, db_path=db, now=NOW,
                 )
             self.assertFalse(espn_fetch.call_args.kwargs["save_snapshots"])
             self.assertEqual(len(df), 4)  # fetch returns everything fetched...
@@ -1423,6 +1423,23 @@ class TestAuditM3OddsApiWeekAndQuota(unittest.TestCase):
             self.assertEqual(set(df["week"]), {14})
             self.assertTrue(df["espn_event_id"].isna().all())
 
+    def test_default_schedule_resolves_snapshots_and_filters_wrong_week(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "nfl.db")
+            upsert_player_roster_map(_roster_rows(), db_path=db)
+            upsert_games([{"game_id": "2026_14_MIN_NE", "season": 2026, "week": 14,
+                           "gameday": "2026-12-13", "home_team": "NE", "away_team": "MIN"}],
+                         db_path=db)
+            events = [self._odds_event("hash", "2026-12-13T18:00:00Z")]
+            with patch.object(m.config, "NFL_DATABASE_PATH", db), \
+                 patch.object(m, "_fetch_odds_api_json", return_value=events):
+                df, _ = m.fetch_odds_api_nfl_props(api_key="fake-key", save_snapshots=True, now=NOW)
+                wrong, _ = m.fetch_odds_api_nfl_props(api_key="fake-key", week=15)
+            self.assertEqual(df["game_id"].tolist(), ["2026_14_MIN_NE"])
+            self.assertEqual(df["week"].tolist(), [14])
+            self.assertEqual(df.attrs["rows_saved"], 1)
+            self.assertTrue(wrong.empty)
+
     def test_no_db_span_over_six_days_skips_late_events(self):
         index = m._index_roster_records(m._normalize_roster_records(_roster_rows()))
         events = [
@@ -1430,10 +1447,27 @@ class TestAuditM3OddsApiWeekAndQuota(unittest.TestCase):
             self._odds_event("e15", "2026-12-20T18:00:00Z"),
         ]
         rows = m._parse_odds_api_events(
-            events, season=2026, week=14, season_type=2, roster_index=index,
+            events, season=2026, week=14, season_type=2, roster_index=index, db_path=":memory:",
         )
         self.assertTrue(rows)
         self.assertEqual({r["game_id"] for r in rows}, {"2026_14_MIN_NE"})
+
+    def test_odds_api_errors_do_not_print_keys_or_urls(self):
+        key = "FAKE-ONLY+secret"
+        url = "https://example.invalid/odds?apiKey=FAKE-ONLY%2Bsecret"
+        nested = RuntimeError("request failed", ValueError(url))
+        for failures in ([RuntimeError(key), nested], [[{"id": url}], nested]):
+            with self.subTest(steps=len(failures), discovery=isinstance(failures[0], list)):
+                out, err = io.StringIO(), io.StringIO()
+                with patch.object(m, "_fetch_odds_api_json", side_effect=failures) as fetch, \
+                     redirect_stdout(out), redirect_stderr(err):
+                    df, _ = m.fetch_odds_api_nfl_props(api_key=key, roster_map=[])
+                self.assertTrue(df.empty)
+                self.assertEqual(fetch.call_count, 2)
+                log = out.getvalue() + err.getvalue()
+                self.assertIn("Warning", log)
+                self.assertNotIn("FAKE-ONLY", log)
+                self.assertNotIn("example.invalid", log)
 
     def test_free_events_endpoint_fallback_saves_quota(self):
         calls = []

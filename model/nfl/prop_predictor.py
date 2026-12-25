@@ -858,12 +858,15 @@ def predict_nfl_props(props_df, game_meta_by_id=None, injuries_by_team=None,
     # Live starting-QB fix: Passing props for a game whose meta omitted the
     # player's own-team QB id must score as starting QBs, not backups.
     # QB ids are checked on the featurized row, the caller meta dict, and
-    # the feature engine's stored games (feature_engine._games_by_id).
+    # the feature engine's stored games (_games_by_id, then _games_by_key).
     meta_by_id = game_meta_by_id if isinstance(game_meta_by_id, dict) else {}
     if "is_starting_qb" in featurized.columns:
         stored_games = getattr(feature_engine, "_games_by_id", None)
         if not isinstance(stored_games, dict):
             stored_games = {}
+        stored_by_key = getattr(feature_engine, "_games_by_key", None)
+        if not isinstance(stored_by_key, dict):
+            stored_by_key = {}
         fix_idx = []
         for idx, row in featurized.iterrows():
             if str(row.get("prop_type", "")) not in ("Passing Yards", "Passing TDs"):
@@ -889,10 +892,26 @@ def predict_nfl_props(props_df, game_meta_by_id=None, injuries_by_team=None,
             if stored_games:
                 for _cand in (row_dict.get("game_id"),
                               str(row_dict.get("game_id")) if row_dict.get("game_id") is not None else None,
-                              row_dict.get("espn_event_id"), row_dict.get("event_id")):
+                              row_dict.get("espn_event_id"), row_dict.get("event_id"), meta.get("game_id")):
                     if _cand is not None and _cand in stored_games and isinstance(stored_games[_cand], dict):
                         stored = stored_games[_cand]
                         break
+            if not stored and stored_by_key:
+                # Same fallback as NFLPropFeatureEngine._merge_game.
+                def _given(key):
+                    value = row_dict.get(key)
+                    return value if _has_id(value) else meta.get(key)
+
+                _season = _finite_float(_given("season"))
+                _week = _finite_float(_given("week"))
+                _home = _norm_team_simple(_given("home_team")) or _norm_team_simple(meta.get("home"))
+                _away = _norm_team_simple(_given("away_team")) or _norm_team_simple(meta.get("away"))
+                if not (_home and _away):
+                    _home = _norm_team_simple(row_dict.get("team"))
+                    _away = _norm_team_simple(row_dict.get("opponent"))
+                if _season is not None and _week is not None and _home and _away:
+                    stored = (stored_by_key.get((int(_season), int(_week), _home, _away))
+                              or stored_by_key.get((int(_season), int(_week), _away, _home)) or {})
             sources = [row_dict, meta, stored]
 
             def _first(key):
@@ -917,6 +936,8 @@ def predict_nfl_props(props_df, game_meta_by_id=None, injuries_by_team=None,
                 fix_idx.append(idx)
         if fix_idx:
             featurized.loc[fix_idx, "is_starting_qb"] = 1.0
+            if "elig_passing" in featurized.columns:
+                featurized.loc[fix_idx, "elig_passing"] = 1
 
     verdicts = _load_backtest_verdicts(
         model_dir=model_dir or getattr(predictor, "model_dir", None)

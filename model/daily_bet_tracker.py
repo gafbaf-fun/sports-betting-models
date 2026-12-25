@@ -129,6 +129,43 @@ def save_ledger(ledger):
         raise
 
 
+def _ensure_user_bet_row(conn, bet_entry):
+    """Insert a `user_bets` mirror row for `bet_entry` if not already present.
+
+    Idempotent on `(game_id, sport)`. Returns True if a row was inserted.
+    """
+    bet_id = bet_entry.get("bet_id")
+    sport = normalize_sport(bet_entry.get("sport"))
+    if bet_id is not None:
+        existing = conn.execute(
+            "SELECT 1 FROM user_bets WHERE game_id = ? AND LOWER(COALESCE(sport, 'nba')) = ? LIMIT 1",
+            (bet_id, sport),
+        ).fetchone()
+        if existing is not None:
+            return False
+
+    status = bet_entry.get("status")
+    actual_result = status.lower() if status in ("WIN", "LOSS", "PUSH") else None
+    profit_loss = bet_entry.get("profit_loss") if actual_result is not None else None
+    resolved_at = None
+    if actual_result is not None:
+        resolved_at = bet_entry.get("settled_at") or bet_entry.get("resolved_at") or datetime.now().isoformat()
+    conn.execute(
+        """INSERT INTO user_bets
+           (bet_type, game_id, team_or_player, prop_type, line, prediction,
+            stake, odds, model_prob, model_ev, sport, actual_result, profit_loss, placed_at, resolved_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            bet_entry.get("bet_type"), bet_id, bet_entry.get("selection"),
+            bet_entry.get("matchup"), bet_entry.get("line"), bet_entry.get("pick_type"),
+            bet_entry.get("stake"), bet_entry.get("odds"), bet_entry.get("model_prob"),
+            bet_entry.get("model_ev"), sport, actual_result, profit_loss,
+            bet_entry.get("placed_at"), resolved_at,
+        ),
+    )
+    return True
+
+
 def log_bet(bet_entry, sync_sqlite=True):
     # Normalize and default sport
     sport = normalize_sport(bet_entry.get("sport"))
@@ -151,43 +188,29 @@ def log_bet(bet_entry, sync_sqlite=True):
                 "Invalid tracker format: bets must be a list; "
                 "refusing to overwrite malformed ledger")
         # Deduplicate by bet_id (non-dict entries are skipped and preserved).
-        if any(
-            isinstance(b, dict) and b.get("bet_id") == bet_entry.get("bet_id")
-            for b in bets
-        ):
-            return False
-        bets.append(bet_entry)
-        save_ledger(ledger)
+        existing = next(
+            (b for b in bets if isinstance(b, dict) and b.get("bet_id") == bet_entry.get("bet_id")),
+            None,
+        )
+        if existing is None:
+            bets.append(bet_entry)
+        if not sync_sqlite:
+            if existing is None:
+                save_ledger(ledger)
+            return existing is None
 
-    if sync_sqlite:
+        # Keep the insert invisible to the standalone resolver until the ledger
+        # owns this id. On a crash, retry from the original ledger terms.
         conn = get_connection()
         try:
-            conn.execute(
-                """INSERT INTO user_bets
-                   (bet_type, game_id, team_or_player, prop_type, line, prediction,
-                    stake, odds, model_prob, model_ev, sport, actual_result, profit_loss, placed_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    bet_entry["bet_type"],
-                    bet_entry["bet_id"],
-                    bet_entry["selection"],
-                    bet_entry.get("matchup"),
-                    bet_entry.get("line"),
-                    bet_entry["pick_type"],
-                    bet_entry["stake"],
-                    bet_entry["odds"],
-                    bet_entry["model_prob"],
-                    bet_entry["model_ev"],
-                    sport,
-                    None,
-                    None,
-                    bet_entry["placed_at"],
-                ),
-            )
-            conn.commit()
+            inserted = _ensure_user_bet_row(conn, existing if existing is not None else bet_entry)
+            if existing is None:
+                save_ledger(ledger)
+            if inserted:
+                conn.commit()
+            return existing is None or inserted
         finally:
             conn.close()
-    return True
 
 
 def record_closing_odds(bet_id, closing_odds, sync_sqlite=True):

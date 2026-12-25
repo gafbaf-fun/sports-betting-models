@@ -597,5 +597,148 @@ class TestRenderMarkdown(unittest.TestCase):
         self.assertNotIn("None", text)
 
 
+class TestPropModelVersion(unittest.TestCase):
+    def test_default_model_dir_reads_config_nfl_model_dir(self):
+        import config as app_config
+        from model.nfl.clv_tracker import _prop_model_version, _prop_prediction_rows
+
+        with tempfile.TemporaryDirectory() as tmp:
+            props_dir = os.path.join(tmp, "props")
+            os.makedirs(props_dir, exist_ok=True)
+            with open(os.path.join(props_dir, "prop_metadata.json"), "w", encoding="utf-8") as handle:
+                json.dump({"version": 1, "model_version": "props_20261222-1430"}, handle)
+            with patch.object(app_config, "NFL_MODEL_DIR", tmp):
+                self.assertEqual(_prop_model_version(None), "props_20261222-1430")
+                rows = _prop_prediction_rows(
+                    [{
+                        "game_id": GAME,
+                        "player_id": "00-0036900",
+                        "prop_type": "Passing Yards",
+                        "line": 250.5,
+                        "p_over": 0.55,
+                        "p_under": 0.45,
+                        "p_push": 0.0,
+                    }],
+                    snapshot_time="2026-12-10T18:00:00+00:00",
+                    model_dir=None,
+                )
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["model_version"], "props_20261222-1430")
+
+    def test_propline_capture_uses_prop_metadata_version_when_attr_is_none(self):
+        import config as app_config
+        from model.nfl import propline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            props_dir = os.path.join(tmp, "props")
+            os.makedirs(props_dir, exist_ok=True)
+            with open(os.path.join(props_dir, "prop_metadata.json"), "w", encoding="utf-8") as handle:
+                json.dump({"model_version": "props_20261222-1430"}, handle)
+            scored = pd.DataFrame([{"game_id": GAME, "player_id": "p1"}])
+            scored.attrs["model_hash"] = "abc123"
+            scored.attrs["model_version"] = None
+            parsed = pd.DataFrame([{"game_id": GAME, "player_id": "p1"}])
+            captured_kwargs = {}
+
+            def _fake_save(df, **kwargs):
+                captured_kwargs.update(kwargs)
+                return 1
+
+            with patch.object(app_config, "NFL_MODEL_DIR", tmp), \
+                 patch.object(propline, "fetch", return_value=([{"id": "ev1"}], 10)), \
+                 patch.object(propline, "parse", return_value=parsed), \
+                 patch("model.nfl.prop_predictor.predict_nfl_props", return_value=scored), \
+                 patch("model.nfl.reception_capture.save_pairs", side_effect=_fake_save):
+                res = propline.capture(
+                    db_path=os.path.join(tmp, "nfl.db"),
+                    model_dir=None,
+                    context={"game_meta_by_id": {GAME: {}}, "injuries_by_team": {}, "weather_by_game": {}},
+                )
+            self.assertEqual(res["saved"], 1)
+            self.assertEqual(captured_kwargs["model_version"], "props_20261222-1430")
+
+
+class TestLoggedMoneylineClv(unittest.TestCase):
+    def test_logged_moneyline_uses_taken_odds_not_open_snapshot(self):
+        from model.nfl.database import save_odds_snapshots
+        from model.nfl.key_numbers import american_to_implied
+
+        open_t = "2026-12-08T14:00:00+00:00"
+        close_t = "2026-12-14T17:00:00+00:00"
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "nfl.db")
+            ledger = os.path.join(tmp, "ledger.json")
+            save_odds_snapshots([
+                _snap("ML_GAME", "h2h", open_t, home_price=-150, away_price=130),
+                _snap("ML_GAME", "h2h", close_t, home_price=-180, away_price=155),
+            ], db_path=db)
+            ledger_payload = {
+                "bets": [
+                    {
+                        "bet_id": "ml-at-close",
+                        "sport": "nfl",
+                        "nfl_game_id": "ML_GAME",
+                        "bet_type": "moneyline",
+                        "side": "home",
+                        "selection": "BUF ML",
+                        "odds": -180,
+                    },
+                    {
+                        "bet_id": "ml-early-home",
+                        "sport": "nfl",
+                        "nfl_game_id": "ML_GAME",
+                        "bet_type": "moneyline",
+                        "side": "home",
+                        "selection": "BUF ML",
+                        "odds": -130,
+                    },
+                    {
+                        "bet_id": "ml-early-away",
+                        "sport": "nfl",
+                        "nfl_game_id": "ML_GAME",
+                        "bet_type": "moneyline",
+                        "side": "away",
+                        "selection": "NYJ ML",
+                        "odds": 190,
+                    },
+                    {
+                        "bet_id": "ml-no-odds",
+                        "sport": "nfl",
+                        "nfl_game_id": "ML_GAME",
+                        "bet_type": "moneyline",
+                        "side": "home",
+                        "selection": "BUF ML",
+                    },
+                ]
+            }
+            with open(ledger, "w", encoding="utf-8") as handle:
+                json.dump(ledger_payload, handle)
+
+            report = compute_clv_report(season=2026, week=14, db_path=db, ledger_path=ledger)
+            rows = {r["bet_id"]: r for r in report["logged_bets"]["rows"]}
+            self.assertEqual(set(rows), {"ml-at-close", "ml-early-home", "ml-early-away"})
+
+            close_home, close_away = devig_two_way(-180, 155)
+            # Bet taken at closing price must NOT be credited with the open-to-close move.
+            at_close = rows["ml-at-close"]
+            self.assertAlmostEqual(at_close["open_line"], american_to_implied(-180))
+            self.assertAlmostEqual(at_close["close_line"], close_home)
+            self.assertAlmostEqual(at_close["clv_prob"], close_home - american_to_implied(-180))
+            self.assertLess(at_close["clv_prob"], 0.0)
+            self.assertFalse(at_close["beat_close"])
+
+            # Sharp early prices beat the fair close.
+            early_home = rows["ml-early-home"]
+            self.assertAlmostEqual(early_home["open_line"], american_to_implied(-130))
+            self.assertAlmostEqual(early_home["clv_prob"], close_home - american_to_implied(-130))
+            self.assertTrue(early_home["beat_close"])
+
+            early_away = rows["ml-early-away"]
+            self.assertAlmostEqual(early_away["open_line"], american_to_implied(190))
+            self.assertAlmostEqual(early_away["close_line"], close_away)
+            self.assertAlmostEqual(early_away["clv_prob"], close_away - american_to_implied(190))
+            self.assertTrue(early_away["beat_close"])
+
+
 if __name__ == "__main__":
     unittest.main()

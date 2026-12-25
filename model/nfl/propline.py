@@ -123,6 +123,7 @@ def parse(events, db_path, now):
 
 
 def capture(db_path=None, model_dir=None, odds=None, context=None):
+    from .clv_tracker import _prop_model_version
     from .prop_card import build_prop_slate_context
     from .prop_predictor import predict_nfl_props
     from .reception_capture import save_pairs
@@ -141,5 +142,6 @@ def capture(db_path=None, model_dir=None, odds=None, context=None):
                                **{k: context[k] for k in ("game_meta_by_id", "injuries_by_team", "weather_by_game")})
     result["saved"] = save_pairs(scored, db_path=_resolve_path(db_path),
         captured_at=datetime.now(timezone.utc).isoformat(), source="propline",
-        model_hash=scored.attrs["model_hash"], model_version=scored.attrs["model_version"] or "phase2_props")
+        model_hash=scored.attrs["model_hash"],
+        model_version=scored.attrs.get("model_version") or _prop_model_version(model_dir))
     return result
