@@ -384,6 +384,7 @@ class PointInTimeTeamEngine:
         self.league_avgs = dict(_LEAGUE_TEAM_STAT_DEFAULTS)
         self._league_totals = defaultdict(float)
         self._league_team_games = 0
+        self._league_box_team_games = 0
 
     def _maybe_apply_offseason_reversion(self, target_dt):
         """Regress Elo ratings toward 1500 and reset seasonal counters after offseason gaps."""
@@ -414,7 +415,9 @@ class PointInTimeTeamEngine:
         )
         if self._league_team_games > 0:
             for k in _LEAGUE_TEAM_STAT_DEFAULTS:
-                val = self._league_totals.get(k, 0.0) / self._league_team_games
+                # Box-score stats exist only for games with box scores; dividing by every game understates them.
+                n_games = self._league_team_games if k == "pts" else self._league_box_team_games
+                val = self._league_totals.get(k, 0.0) / max(n_games, 1)
                 if val > 0:
                     self.league_avgs[k] = val
 
@@ -753,6 +756,7 @@ class PointInTimeTeamEngine:
                         "top5_min_share": tb["top5_min_share"],
                         "top5_set": tb["top5_set"],
                     })
+                    self._league_box_team_games += 1
                     for k in ("reb", "ast", "tov", "fg3m", "stl", "blk"):
                         self._league_totals[k] += tb[k]
                 self.team_games[team].append(rec)

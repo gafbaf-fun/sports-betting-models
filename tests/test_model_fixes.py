@@ -18,6 +18,7 @@ from scipy.special import logit
 
 from model.feature_store import (
     _LEAGUE_PLAYER_PRIORS,
+    PointInTimeTeamEngine,
     _build_player_feature_row,
     _nba_season_year,
 )
@@ -544,6 +545,25 @@ class TestOperationalConfig(unittest.TestCase):
             count = conn.execute("SELECT COUNT(*) FROM game_results").fetchone()[0]
             conn.close()
             self.assertEqual(count, 1)
+
+
+class TestLeagueAverages(unittest.TestCase):
+    def test_games_without_box_scores_do_not_dilute_box_stats(self):
+        box = {"reb": 44.0, "ast": 26.0, "tov": 14.0, "fg3m": 12.0, "stl": 8.0, "blk": 5.0,
+               "top5_min_share": 0.6, "top5_set": set()}
+        game = {"home_team": "BOS", "away_team": "NYK", "home_score": 120, "away_score": 110}
+        engine = PointInTimeTeamEngine()
+        engine.record_date_games(
+            [{**game, "game_date": "2026-11-01"}],
+            {("2026-11-01", "BOS"): box, ("2026-11-01", "NYK"): box},
+        )
+        engine.record_date_games(
+            [{**game, "game_date": "2026-11-03", "home_score": 100, "away_score": 90}], {}
+        )
+        engine.refresh_date_level_ratings(pd.to_datetime("2026-11-04"))
+        for stat in ("reb", "ast", "tov", "fg3m", "stl", "blk"):
+            self.assertAlmostEqual(engine.league_avgs[stat], box[stat])
+        self.assertAlmostEqual(engine.league_avgs["pts"], 105.0)
 
 
 if __name__ == "__main__":
