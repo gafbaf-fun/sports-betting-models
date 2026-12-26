@@ -188,7 +188,7 @@ def predict_game(home_team, away_team, team_stats_df=None, model=None, include_i
                     "away_win_prob": ap,
                     "predicted_winner": ht if hp > 0.5 else at,
                     "confidence": max(hp, ap),
-                    "method": "trained_date_aligned_ensemble",
+                    "method": "trained_date_aligned_ensemble" if pred.get("used_model", True) else "win_pct_formula",
                     "injury_adjustment": pred.get("injury_adjustment", 0.0),
                 }
 

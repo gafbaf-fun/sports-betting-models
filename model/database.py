@@ -293,7 +293,7 @@ def save_bet_outcome(bet_data, conn=None):
                 """SELECT id FROM bet_outcomes
                    WHERE bet_type = ? AND team_or_player = ? AND prediction = ?
                      AND prop_type = ? AND ABS(COALESCE(line, 0) - ?) < 0.5
-                     AND ABS(odds - ?) < 10 AND placed_at > datetime('now', '-1 day')
+                     AND ABS(odds - ?) < 10 AND placed_at > datetime('now', 'localtime', '-1 day')
                      AND actual_result IS NULL""",
                 (
                     bet_type, bet_data.get("team_or_player"), bet_data.get("prediction"),
@@ -304,7 +304,7 @@ def save_bet_outcome(bet_data, conn=None):
             dup = c.execute(
                 """SELECT id FROM bet_outcomes
                    WHERE bet_type = ? AND team_or_player = ? AND prediction = ?
-                     AND ABS(odds - ?) < 10 AND placed_at > datetime('now', '-1 day')
+                     AND ABS(odds - ?) < 10 AND placed_at > datetime('now', 'localtime', '-1 day')
                      AND actual_result IS NULL""",
                 (bet_type, bet_data.get("team_or_player"), bet_data.get("prediction"), bet_data.get("odds", 0)),
             ).fetchone()
@@ -616,7 +616,7 @@ def get_user_performance(conn=None, sport=None):
         "total_bets": total_bets,
         "wins": wins,
         "losses": losses,
-        "win_rate": (wins / total_bets * 100) if total_bets > 0 else 0,
+        "win_rate": (wins / (wins + losses) * 100) if wins + losses > 0 else 0,
         "total_staked": total_staked,
         "total_profit": total_profit,
         "roi": (total_profit / total_staked * 100) if total_staked > 0 else 0,
@@ -673,7 +673,7 @@ def save_player_season_average(player_data, conn=None):
 def get_cached_season_averages(season=NBA_CURRENT_SEASON_YEAR, max_age_hours=24, conn=None):
     with _db_session(conn) as c:
         return pd.read_sql_query(
-            "SELECT * FROM player_season_averages WHERE season = ? AND fetched_at > datetime('now', ?)",
+            "SELECT * FROM player_season_averages WHERE season = ? AND fetched_at > datetime('now', 'localtime', ?)",
             c,
             params=(season, f"-{int(max_age_hours)} hours"),
         )

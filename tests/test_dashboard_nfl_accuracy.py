@@ -5,6 +5,7 @@ import tempfile
 import unittest
 
 from streamlit.testing.v1 import AppTest
+from tests.temp_database import TempDatabase
 
 try:  # discover puts tests/ on sys.path; dotted invocation does not
     from test_dashboard_nfl_props_cache import _exceptions
@@ -164,7 +165,7 @@ finally:
 """
 
 
-class TestAccuracySection(unittest.TestCase):
+class TestAccuracySection(TempDatabase, unittest.TestCase):
     def test_missing_file_message_and_button(self):
         with tempfile.TemporaryDirectory() as td:
             script, _cap = _section_script(td, "missing.json")

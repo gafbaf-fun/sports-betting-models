@@ -377,7 +377,7 @@ class AccountTests(unittest.TestCase):
             self.assertEqual(account.main(["--adjust", "7", "--reason", "other sports"]), 0)
             self.assertEqual(account.main(["--show"]), 0)
         self.assertIn(
-            "DraftKings balance $90.00 + $13.00 open NBA stakes = $103.00", out.getvalue()
+            "DraftKings balance $90.00 + $13.00 open stakes = $103.00", out.getvalue()
         )
         self.assertEqual(account.get_balance(self.account_path), 110.0)
         with unittest.mock.patch.object(account, "ACCOUNT_PATH", self.account_path):
@@ -401,8 +401,8 @@ class AccountTests(unittest.TestCase):
             )
         self.assertEqual(account.get_balance(self.account_path), 90.0)
         text = out.getvalue()
-        self.assertIn("open NBA stakes not added", text)
-        self.assertNotIn("+ $13.00 open NBA stakes", text)
+        self.assertIn("open stakes not added", text)
+        self.assertNotIn("+ $13.00 open stakes", text)
 
 
 if __name__ == "__main__":

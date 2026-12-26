@@ -49,6 +49,7 @@ from model.nfl.model_trainer import (  # noqa: E402
     _safe_dist_total,
     _weight_dict,
     dump_json,
+    latest_gameday,
     expected_calibration_error,
     season_recency_weights,
     week_grouped_walk_forward_splits,
@@ -145,6 +146,7 @@ class NFLSignalBTrainer:
         """Fit residual heads on OOF Signal A output and closing lines."""
         if len(x_df) != len(meta_df):
             raise ValueError("X_df and meta_df must have the same number of rows")
+        self.latest_game_date = latest_gameday(meta_df)
         y_win = np.asarray(y_win, dtype=float)
         y_margin = np.asarray(y_margin, dtype=float)
         y_total = np.asarray(y_total, dtype=float)
@@ -542,6 +544,7 @@ class NFLSignalBTrainer:
         dump_json(os.path.join(directory, "nfl_signal_b_metadata.json"), {
             "model": "nfl_signal_b",
             "trained_at": datetime.now(timezone.utc).isoformat(),
+            "latest_game_date": getattr(self, "latest_game_date", None),
             "metrics": self.metrics,
             "alpha_ml": self.alpha_ml,
             "beta_ml": self.beta_ml,

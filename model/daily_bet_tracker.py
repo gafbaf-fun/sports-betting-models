@@ -489,6 +489,9 @@ def log_unlogged_slates(log_path=None, through_date=None, verbose=True):
         d for d in slate_dates
         if d not in logged or (logged[d].get("day") or {}).get("pending")
     )
+    if to_log:
+        # Later entries hold running totals that include these slates, so redo them too.
+        to_log = sorted({*to_log, *(d for d in logged if d and to_log[0] < d < through_date)})
     if through_date not in to_log:
         to_log.append(through_date)
     return [log_previous_slate_results(d, log_path=path, verbose=verbose) for d in to_log]

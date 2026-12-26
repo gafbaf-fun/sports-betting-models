@@ -16,6 +16,7 @@ from streamlit.testing.v1 import AppTest
 from dashboard import nfl_views
 from model import ai_analyst
 from model import daily_bet_tracker
+from tests.temp_database import TempDatabase
 try:  # discover puts tests/ on sys.path; dotted invocation does not
     from test_dashboard_nfl_props_cache import (
         FUTURE_ISO, _by_prefix as _by_key_prefix, _estimated_row as _lean, _exceptions,
@@ -356,7 +357,7 @@ def _markdown(at):
     return "\n".join(parts)
 
 
-class TestPropsPage(unittest.TestCase):
+class TestPropsPage(TempDatabase, unittest.TestCase):
     def tearDown(self):
         _restore_modules()
 

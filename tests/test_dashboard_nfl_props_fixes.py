@@ -16,6 +16,7 @@ from streamlit.testing.v1 import AppTest
 from dashboard import nfl_views
 from model import ai_analyst, daily_bet_tracker
 from model import daily_card
+from tests.temp_database import TempDatabase
 try:  # discover puts tests/ on sys.path; dotted invocation does not
     from test_dashboard_nfl_props_cache import (
         _all_text, _button, _by_prefix, _entries as _log_entries,
@@ -177,7 +178,7 @@ nfl_views._render_nfl_prop_log_form(st.session_state["nfl_prop_log_target"], 200
             self.assertEqual(entries[0]["bookmaker"], "FanDuel")
 
 
-class TestAnalystSavedOnly(unittest.TestCase):
+class TestAnalystSavedOnly(TempDatabase, unittest.TestCase):
     def tearDown(self):
         _restore_modules()
 

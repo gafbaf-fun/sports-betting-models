@@ -656,6 +656,7 @@ class PerformanceLogTests(unittest.TestCase):
         from model import daily_bet_tracker as dbt
 
         bets = [
+            self._bet("2026-12-04", "Z", "WIN", 10, 0, "Logged before the missed day"),
             self._bet("2026-12-05", "A", "WIN", 10, 5, "Missed day"),
             self._bet("2026-12-06", "B", "LOSS", 10, -10, "Already logged"),
             self._bet("2026-12-07", "C", "WIN", 10, 9, "Was pending"),
@@ -668,16 +669,21 @@ class PerformanceLogTests(unittest.TestCase):
                 json.dump({"bets": bets}, f)
             with open(log_path, "w") as f:
                 json.dump({"entries": [
-                    {"slate_date": "2026-12-06", "day": {"pending": 0}, "bets": [], "marker": "keep"},
+                    {"slate_date": "2026-12-04", "day": {"pending": 0}, "bets": [], "marker": "keep"},
+                    {"slate_date": "2026-12-06", "day": {"pending": 0}, "bets": []},
                     {"slate_date": "2026-12-07", "day": {"pending": 1}, "bets": []},
                 ]}, f)
             with unittest.mock.patch.object(dbt, "TRACKER_PATH", ledger_path):
                 records = dbt.log_unlogged_slates(log_path=log_path, through_date="2026-12-08", verbose=False)
-            self.assertEqual([r["slate_date"] for r in records], ["2026-12-05", "2026-12-07", "2026-12-08"])
+            self.assertEqual([r["slate_date"] for r in records],
+                             ["2026-12-05", "2026-12-06", "2026-12-07", "2026-12-08"])
             with open(log_path) as f:
                 entries = {e["slate_date"]: e for e in json.load(f)["entries"]}
-            self.assertEqual(sorted(entries), ["2026-12-05", "2026-12-06", "2026-12-07", "2026-12-08"])
-            self.assertEqual(entries["2026-12-06"].get("marker"), "keep")
+            self.assertEqual(sorted(entries),
+                             ["2026-12-04", "2026-12-05", "2026-12-06", "2026-12-07", "2026-12-08"])
+            self.assertEqual(entries["2026-12-04"].get("marker"), "keep")
+            # Dec 6 was already logged, but its running total lacked the missed Dec 5 bet.
+            self.assertEqual(entries["2026-12-06"]["running"]["net_profit_loss"], -5.0)
             self.assertEqual(entries["2026-12-07"]["day"]["pending"], 0)
             self.assertEqual(entries["2026-12-07"]["day"]["net_profit_loss"], 9.0)
             self.assertNotIn("2026-12-09", entries)

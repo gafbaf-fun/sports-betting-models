@@ -31,9 +31,9 @@ fi
 echo "Using Python: $PYTHON_BIN ($("$PYTHON_BIN" --version 2>&1))"
 echo ""
 
-# Kill any existing Streamlit processes
+# Stop an earlier copy of this dashboard, not other Streamlit apps
 echo "Stopping any existing dashboard processes..."
-pkill -9 -f "streamlit" 2>/dev/null
+pkill -9 -f "streamlit run .*dashboard/app\.py" 2>/dev/null
 sleep 1
 
 # Start Streamlit in background

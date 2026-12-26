@@ -51,6 +51,19 @@ from model.utils import (
 )
 
 
+def _same_player_entries(norm, by_name):
+    """Games of the one player with the same last name and first initial, else None.
+
+    Catches spellings such as Herb/Herbert Jones without mixing up different players.
+    """
+    parts = norm.split()
+    if len(parts) < 2:
+        return None
+    matches = [k for k in by_name
+               if k.split()[-1:] == parts[-1:] and len(k.split()) > 1 and k[0] == norm[0]]
+    return by_name[matches[0]] if len(matches) == 1 else None
+
+
 class TeamBetBacktester:
     """Strictly leak-free chronological walk-forward backtester for TeamBetModelTrainer."""
 
@@ -314,12 +327,7 @@ class HistoricalBetReplay:
                 norm = normalize_player_name(str(bet["team_or_player"]))
                 entries = player_game_index[pt].get(norm)
                 if not entries:
-                    # fallback last-name match
-                    last = norm.split()[-1] if norm else ""
-                    for k, v in player_game_index[pt].items():
-                        if last and last in k:
-                            entries = v
-                            break
+                    entries = _same_player_entries(norm, player_game_index[pt])
                 if not entries:
                     continue
                 hit = next(

@@ -1101,6 +1101,8 @@ def _verify_archive(adir):
     files = manifest.get("files") or {}
     if not files:
         errors.append("manifest has no files")
+    elif all(isinstance(info, dict) and info.get("missing") for info in files.values()):
+        errors.append("taken before the first promotion, so it holds no model files")
     for rel, info in files.items():
         if not isinstance(info, dict) or info.get("missing"):
             continue
@@ -1184,6 +1186,7 @@ def run_rollback(model_dir=None, archive_id=None, db_path=None):
         raise ValueError(f"archive {aid} failed verification: {'; '.join(errors)}")
     kind = match.get("kind") or "team"
     with _RetrainLock(model_dir):
+        interrupted = os.path.exists(_marker_path(model_dir))
         pre = _archive_current(model_dir, kind, reason=f"pre-rollback (restoring {aid})")
         pre_dir = os.path.join(root, pre["archive_id"])
         _write_marker(model_dir, kind, aid)
@@ -1192,7 +1195,8 @@ def run_rollback(model_dir=None, archive_id=None, db_path=None):
             _load_test_kind(kind, model_dir, db_path)
         except Exception as exc:
             _restore_archive_files(pre_dir, kind, model_dir)
-            _clear_marker(model_dir)
+            if not interrupted:  # else the restored files are the half-promoted mix: keep the warning
+                _clear_marker(model_dir)
             raise RuntimeError(
                 f"rollback load test failed ({type(exc).__name__}: {exc}); "
                 f"restored pre-rollback archive {pre['archive_id']}") from exc

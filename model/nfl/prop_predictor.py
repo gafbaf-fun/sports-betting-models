@@ -234,6 +234,8 @@ def _student_t_pos_moments(mu, sigma, df):
         z_hi = a + 40.0
     z_hi = max(z_hi, a + 12.0)
     grid = np.linspace(a, z_hi, 4001)
+    if grid[1] - grid[0] > 0.25:  # very heavy tail (df near 2): keep the peak finely sampled
+        grid = np.concatenate([np.linspace(a, a + 40.0, 4001)[:-1], np.geomspace(1.0, z_hi - a - 39.0, 4001) + a + 39.0])
     pdf = _stats.t.pdf(grid, df)
     w_total = float(np.trapezoid(pdf, grid))
     if w_total <= 0 or not math.isfinite(w_total):

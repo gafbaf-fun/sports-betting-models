@@ -608,10 +608,13 @@ class TeamBetModelTrainer:
         if not self.is_trained:
             return None
 
+        used_model = False
         if matchup_features is not None and self.winner_lr is not None and self.winner_xgb is not None:
             try:
                 baseline_prob = self._predict_winner_from_features(matchup_features)
-            except Exception:
+                used_model = True
+            except Exception as exc:
+                print(f"Winner model failed, using the win%/net-rating formula: {exc}")
                 baseline_prob = self._calculate_baseline_probability(home_stats or {}, away_stats or {})
         else:
             baseline_prob = self._calculate_baseline_probability(home_stats or {}, away_stats or {})
@@ -632,6 +635,7 @@ class TeamBetModelTrainer:
             "away_win_prob": 1.0 - home_prob,
             "baseline_prob": baseline_prob,
             "injury_adjustment": injury_adj,
+            "used_model": used_model,
         }
 
     def predict_margin(self, home_stats=None, away_stats=None, matchup_features=None):

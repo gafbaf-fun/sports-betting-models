@@ -82,8 +82,6 @@ def _read_table(db_path, table):
             from model.nfl.database import _attach_features
             df = _attach_features(df, conn=conn)
         return df
-    except sqlite3.Error:
-        return pd.DataFrame()
     finally:
         conn.close()
 
@@ -231,6 +229,18 @@ def grade_team_predictions(db_path=None, source="live", season=None, week=None, 
     if preds.empty:
         return pd.DataFrame()
     preds = _apply_source_precedence(preds, ["game_id"]) if not sf else preds
+    # Drop live rows made after kickoff before picking one row per game, so an earlier
+    # one still counts. Backtest rows are point-in-time; their created_at is the backfill time.
+    kickoffs = {g.get("game_id"): _kickoff_utc(g.get("gameday"), g.get("gametime"))
+                for g in games.to_dict(orient="records")}
+
+    def _in_time(rec):
+        created, kickoff = _parse_timestamp(rec.get("created_at")), kickoffs.get(rec.get("game_id"))
+        return rec.get("source") != "live" or created is None or kickoff is None or created < kickoff
+
+    preds = preds[[_in_time(rec) for rec in preds.to_dict(orient="records")]]
+    if preds.empty:
+        return pd.DataFrame()
     preds = _latest_per(preds, ["game_id", "source"], which)
     games = games[games["home_score"].notna() & games["away_score"].notna()].copy()
     if games.empty:
@@ -241,13 +251,6 @@ def grade_team_predictions(db_path=None, source="live", season=None, week=None, 
 
     rows = []
     for rec in merged.to_dict(orient="records"):
-        # pre-kickoff filter for live rows only (backtest rows are point-in-time by construction,
-        # their created_at is the backfill time)
-        if (rec.get("source") or "live") == "live":
-            created_dt = _parse_timestamp(rec.get("created_at"))
-            kickoff_dt = _kickoff_utc(rec.get("gameday"), rec.get("gametime"))
-            if created_dt is not None and kickoff_dt is not None and created_dt >= kickoff_dt:
-                continue
         pred_margin = _finite(rec.get("pred_margin"))
         pred_total = _finite(rec.get("pred_total"))
         actual_margin = _finite(rec.get("home_score")) - _finite(rec.get("away_score")) if _finite(rec.get("home_score")) is not None else None
@@ -967,9 +970,10 @@ def summarize_accuracy(graded_team=None, graded_props=None):
         segs = {}
         if "market_spread" in t:
             segs["home_favorite"] = _segments(t, lambda d: np.where(pd.to_numeric(d["market_spread"], errors="coerce") < 0, "home_favorite",
-                                                                    np.where(pd.to_numeric(d["market_spread"], errors="coerce") > 0, "home_underdog", "pickem")), "margin_error")
+                                                                    np.where(pd.to_numeric(d["market_spread"], errors="coerce") > 0, "home_underdog",
+                                                                             np.where(pd.to_numeric(d["market_spread"], errors="coerce") == 0, "pickem", None))), "margin_error")
         if "div_game" in t:
-            segs["divisional"] = _segments(t, lambda d: np.where(pd.to_numeric(d["div_game"], errors="coerce") == 1, "divisional", "non_divisional"), "margin_error")
+            segs["divisional"] = _segments(t, lambda d: np.where(pd.to_numeric(d["div_game"], errors="coerce") == 1, "divisional", np.where(pd.to_numeric(d["div_game"], errors="coerce") == 0, "non_divisional", None)), "margin_error")
         if "roof" in t:
             def _roof(d):
                 vals = []
@@ -979,7 +983,7 @@ def summarize_accuracy(graded_team=None, graded_props=None):
                 return vals
             segs["roof"] = _segments(t, _roof, "margin_error")
         if "wind" in t:
-            segs["wind"] = _segments(t, lambda d: np.where(pd.to_numeric(d["wind"], errors="coerce") >= 15, "wind_ge_15", "wind_lt_15"), "margin_error")
+            segs["wind"] = _segments(t, lambda d: np.where(pd.to_numeric(d["wind"], errors="coerce") >= 15, "wind_ge_15", np.where(pd.to_numeric(d["wind"], errors="coerce") < 15, "wind_lt_15", None)), "margin_error")
         if "home_rest" in t and "away_rest" in t:
             def _rest(d):
                 diff = pd.to_numeric(d["home_rest"], errors="coerce") - pd.to_numeric(d["away_rest"], errors="coerce")
@@ -1085,7 +1089,8 @@ def summarize_accuracy(graded_team=None, graded_props=None):
         summary["props"] = {
             "overall": _prop_block(p, pooled=True),
             "by_type": {str(k): _prop_block(g) for k, g in p.groupby("prop_type", dropna=False)} if "prop_type" in p else {},
-            "by_position": {str(k): _prop_block(g) for k, g in p.groupby("position", dropna=False)} if "position" in p else {},
+            "by_position": {str(k): _prop_block(g, pooled="prop_type" not in g or g["prop_type"].nunique() > 1)
+                            for k, g in p.groupby("position", dropna=False)} if "position" in p else {},
             "break_even_110": BREAK_EVEN_110, "break_even_115": BREAK_EVEN_115,
             "ungradeable_excluded": ungradeable,
         }
@@ -1126,13 +1131,23 @@ def summarize_accuracy(graded_team=None, graded_props=None):
         summary["factor_analysis"]["props"] = prop_factors
         summary["factor_analysis_props_meta"] = prop_factor_meta
 
+        # Split by prop type: errors in yards, receptions and TDs can't be averaged together.
+        def _by_type(d, labels):
+            return [None if label is None or pd.isna(label) else f"{prop_type}: {label}"
+                    for prop_type, label in zip(d["prop_type"], labels)]
+
+        def _flag(d, column, yes, no):
+            values = pd.to_numeric(d[column], errors="coerce")
+            return np.where(values == 1, yes, np.where(values == 0, no, None))
+
         psegs = {}
-        if "position" in p:
-            psegs["position"] = _segments(p, lambda d: list(d["position"]), "error")
-        if "is_home" in p:
-            psegs["home_away"] = _segments(p, lambda d: np.where(pd.to_numeric(d["is_home"], errors="coerce") == 1, "home", np.where(pd.to_numeric(d["is_home"], errors="coerce") == 0, "away", None)), "error")
-        if "is_favorite" in p:
-            psegs["favorite"] = _segments(p, lambda d: np.where(pd.to_numeric(d["is_favorite"], errors="coerce") == 1, "favorite", np.where(pd.to_numeric(d["is_favorite"], errors="coerce") == 0, "underdog", None)), "error")
+        if "prop_type" in p:
+            if "position" in p:
+                psegs["position"] = _segments(p, lambda d: _by_type(d, d["position"]), "error")
+            if "is_home" in p:
+                psegs["home_away"] = _segments(p, lambda d: _by_type(d, _flag(d, "is_home", "home", "away")), "error")
+            if "is_favorite" in p:
+                psegs["favorite"] = _segments(p, lambda d: _by_type(d, _flag(d, "is_favorite", "favorite", "underdog")), "error")
         summary["segments"]["props"] = psegs
     else:
         summary["props"] = {"overall": {"n": 0, "mae": None, "bias": None, "low_sample": True},
@@ -1441,8 +1456,7 @@ def backfill_backtest_predictions(db_path, seasons=None, kinds=("team", "props")
 
     Generation failures (exceptions, or per-prop-type errors) raise/return an
     error result WITHOUT deleting anything. ``source='live'`` rows are never
-    touched; deletes are scoped to the requested seasons (or seasons actually
-    generated when ``seasons`` is None). Returns counts per kind, per-season
+    touched; deletes are scoped to the seasons actually generated. Returns counts per kind, per-season
     counts, and any collected errors. WARNING: writes to ``db_path``.
     """
     db_path = os.path.abspath(str(db_path))
@@ -1470,8 +1484,8 @@ def backfill_backtest_predictions(db_path, seasons=None, kinds=("team", "props")
         return counts
     from model.nfl.database import (get_connection, _insert_prediction,
                                     _insert_prop_predictions)
-    team_seasons = [int(s) for s in seasons] if seasons else sorted({int(r["season"]) for r in team_rows if r.get("season") is not None})
-    prop_seasons = [int(s) for s in seasons] if seasons else sorted({int(r["season"]) for r in prop_rows if r.get("season") is not None})
+    team_seasons = sorted({int(r["season"]) for r in team_rows if r.get("season") is not None})
+    prop_seasons = sorted({int(r["season"]) for r in prop_rows if r.get("season") is not None})
     conn = get_connection(db_path)
     try:
         with conn:
@@ -1582,7 +1596,7 @@ def main(argv=None):
         return 0
     if args.backfill:
         try:
-            counts = backfill_backtest_predictions(db_path)
+            counts = backfill_backtest_predictions(db_path, seasons=[args.season] if args.season else None)
         except Exception as exc:
             print(json.dumps({"backfill": {"error": f"{type(exc).__name__}: {exc}", "team": 0, "props": 0}}, indent=2), file=sys.stderr)
             print(f"backfill failed: {type(exc).__name__}: {exc}", file=sys.stderr)

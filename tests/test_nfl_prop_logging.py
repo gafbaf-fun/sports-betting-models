@@ -38,7 +38,7 @@ class PropLoggingTests(unittest.TestCase):
         }.items():
             for value in values:
                 with self.subTest(key=key, value=value), self.assertRaises(ValueError):
-                    log({**self.row, "stake": 3, key: value}, ledger_path=self.path)
+                    log({**self.row, "stake": 3, key: value}, ledger_path=self.path, now=NOW)
         self.assertFalse(self.path.exists())
         for key, values in {"odds": ["bad", "", 99, False, float("nan")],
                             "side": ["", "wrong"]}.items():
@@ -130,7 +130,7 @@ class PropLoggingTests(unittest.TestCase):
     def test_wrong_sport_and_non_pending_entries_rejected(self):
         for change in (dict(sport="nba"), dict(bet_type="spread"), dict(status="LOSS")):
             with self.assertRaises(ValueError):
-                log(dict(build(self.row, 5), **change), self.path)
+                log(dict(build(self.row, 5), **change), self.path, now=NOW)
         self.assertFalse(self.path.exists())
 
     def test_default_tracker_uses_owned_connection(self):

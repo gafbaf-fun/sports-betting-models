@@ -258,7 +258,9 @@ def fetch_espn_nba_odds(target_date=None, allow_next_day_fallback=True):
         matchups = _open_matchups(target_date, allow_next_day_fallback)
     except Exception as exc:
         print(f"Error fetching ESPN odds: {exc}")
-        return pd.DataFrame(columns=ODDS_COLUMNS), SOURCE_LABEL
+        failed = pd.DataFrame(columns=ODDS_COLUMNS)
+        failed.attrs["fetch_error"] = str(exc)
+        return failed, SOURCE_LABEL
 
     rows = [r for m in matchups for r in _game_odds_rows(m)]
     print(f"Found {len(rows)} ESPN odds records ({BOOKMAKER}) across {len(matchups)} open games")
@@ -507,7 +509,9 @@ def fetch_espn_player_props(target_date=None, include_threes=True, allow_next_da
         matchups = _open_matchups(target_date, allow_next_day_fallback)
     except Exception as exc:
         print(f"Error fetching ESPN player props: {exc}")
-        return pd.DataFrame(columns=PROP_COLUMNS), SOURCE_LABEL
+        failed = pd.DataFrame(columns=PROP_COLUMNS)
+        failed.attrs["fetch_error"] = str(exc)
+        return failed, SOURCE_LABEL
 
     items = _fetch_prop_items([m["event_id"] for m in matchups])
     lines_by_event = {event_id: _two_sided_lines(i) for event_id, i in items.items()}

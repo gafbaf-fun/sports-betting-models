@@ -54,6 +54,7 @@ from model.nfl.model_trainer import (  # noqa: E402
     _positive_proba,
     _rmse,
     dump_json,
+    latest_gameday,
     expected_calibration_error,
     season_recency_weights,
     week_grouped_walk_forward_splits,
@@ -353,6 +354,7 @@ class NFLPropModelTrainer:
         self.bundles = {}
         self.metrics = {}
         self.training_seasons = []
+        self.latest_game_date = None
         self.is_trained = False
 
     def _log(self, message):
@@ -364,6 +366,7 @@ class NFLPropModelTrainer:
             raise ValueError("Training dataframe is empty")
         seasons_present = sorted({int(s) for s in _numeric(df, "season", np.nan) if np.isfinite(s)})
         self.training_seasons = seasons_present
+        self.latest_game_date = latest_gameday(df)
         self.bundles, self.metrics = {}, {}
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", ConvergenceWarning)
@@ -757,6 +760,7 @@ class NFLPropModelTrainer:
             "model": "nfl_props",
             "version": STATE_VERSION,
             "trained_at": datetime.now(timezone.utc).isoformat(),
+            "latest_game_date": self.latest_game_date,
             "training_seasons": [int(s) for s in self.training_seasons],
             "filters": {
                 "Passing Yards": "elig_passing & is_starting_qb == 1.0",
@@ -797,6 +801,7 @@ def load_prop_models(model_dir=None):
         meta = state.get("metadata") or {}
         trainer.metrics = {pt: (blk.get("metrics") or {}) for pt, blk in (meta.get("props") or {}).items()}
         trainer.training_seasons = list(meta.get("training_seasons") or [])
+        trainer.latest_game_date = meta.get("latest_game_date")
     elif isinstance(state, dict):
         trainer.bundles = state
     trainer.is_trained = bool(trainer.bundles)

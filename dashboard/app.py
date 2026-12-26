@@ -98,6 +98,11 @@ def _on_set_balance():
     _reset_balance_form("set")
 
 
+def _md_dollars(text):
+    """Escape dollar signs, which Streamlit Markdown would otherwise read as LaTeX."""
+    return str(text).replace("$", "\\$")
+
+
 def _on_adjust_balance():
     """Manual-adjustment form callback (runs before the page renders)."""
     from model import account as account_mod
@@ -232,6 +237,7 @@ def load_team_data():
     except Exception as e:
         print(f"Error fetching odds: {e}")
         odds_df, remaining = pd.DataFrame(), 0
+        odds_df.attrs["fetch_error"] = str(e)
     return team_stats, odds_df, remaining
 
 
@@ -242,6 +248,7 @@ def load_player_props_data():
     except Exception as e:
         print(f"Error fetching player props: {e}")
         props_df, remaining = pd.DataFrame(), 0
+        props_df.attrs["fetch_error"] = str(e)
     try:
         player_stats = compute_local_player_season_averages()
     except Exception as e:
@@ -553,10 +560,10 @@ def _render_account_card():
         # result message is passed along in session state.
         _flash = st.session_state.pop("acct_flash", None)
         if _flash:
-            st.success(_flash)
+            st.success(_md_dollars(_flash))
         _flash_error = st.session_state.pop("acct_flash_error", None)
         if _flash_error:
-            st.error(_flash_error)
+            st.error(_md_dollars(_flash_error))
         default_bal = 0.0
         if acct.get("corrupt"):
             st.error("The account file (data/account.json) is corrupt, so the balance can't be read. "
@@ -986,20 +993,20 @@ def page_card():
                 skipped = missed[0]
                 worst = _worst_net(skipped)
                 if worst is not None and worst > 0:
-                    st.info(
+                    st.info(_md_dollars(
                         f"Goal: {skipped} of {n_legs} winners profit but can't guarantee the "
                         f"${min_profit:.0f} minimum (worst case {_money(worst)}); "
                         f"any {goal_k} of {n_legs} is guaranteed."
-                    )
+                    ))
                 else:
                     worst_text = f" (worst case {_money(worst)})" if worst is not None else ""
-                    st.info(
+                    st.info(_md_dollars(
                         f"Goal: {skipped} of {n_legs} winners can lose{worst_text}; "
                         f"any {goal_k} of {n_legs} is guaranteed (at least ${min_profit:.0f} profit)."
-                    )
+                    ))
             else:
-                st.success(f"Goal met: any {goal_k} of {n_legs} winners is guaranteed profit "
-                           f"(at least ${min_profit:.0f}).")
+                st.success(_md_dollars(f"Goal met: any {goal_k} of {n_legs} winners is guaranteed profit "
+                                       f"(at least ${min_profit:.0f})."))
         else:
             tried = " or ".join(f"{k} of {n_legs}" for k in goal_ladder) or "a majority"
             profitable_majority = [
@@ -1010,12 +1017,12 @@ def page_card():
             ]
             if profitable_majority:
                 best = min(profitable_majority, key=lambda r: int(r["k"]))
-                st.warning(
+                st.warning(_md_dollars(
                     f"No winner count guarantees the ${min_profit:.0f} minimum at these prices: "
                     f"{best['k']} of {n_legs} winners still profit (worst case "
                     f"{_money(float(best['min_net']))}), but nothing is guaranteed. "
                     f"Check the outcome table before betting."
-                )
+                ))
             else:
                 st.warning(f"No winner-count guarantee at these prices (tried {tried}). Check the outcome table before betting.")
 
@@ -1098,7 +1105,11 @@ def page_team_bets():
         team_stats, odds_df, remaining = load_team_data()
 
     if odds_df.empty:
-        st.warning("No games available right now. Check back closer to game time.")
+        if odds_df.attrs.get("fetch_error"):
+            load_team_data.clear()  # don't keep a failed load for 20 minutes
+            st.error("Could not load the odds. Press Refresh to try again.")
+        else:
+            st.warning("No games available right now. Check back closer to game time.")
         st.info(_source_label(remaining))
         return
 
@@ -1205,7 +1216,11 @@ def page_player_props():
         props_df, player_stats, team_stats, remaining = load_player_props_data()
 
     if props_df.empty:
-        st.warning("No player props available right now.")
+        if props_df.attrs.get("fetch_error"):
+            load_player_props_data.clear()
+            st.error("Could not load player props. Press Refresh to try again.")
+        else:
+            st.warning("No player props available right now.")
         st.info(_source_label(remaining))
         return
 
@@ -1652,7 +1667,8 @@ def page_my_bets():
 
     try:
         perf = get_user_performance(sport=sport_arg)
-    except Exception:
+    except Exception as e:
+        st.error(f"Could not read your bets: {e}")
         perf = {
             "total_bets": 0, "wins": 0, "losses": 0, "win_rate": 0,
             "total_staked": 0, "total_profit": 0, "roi": 0, "pending_count": 0, "pending_stake": 0,
@@ -1730,8 +1746,8 @@ def page_my_bets():
                         f'<span>${float(b.get("stake") or 0):.2f}</span>{pill("PENDING", "pending")}</span></div>'
                         for b in pending_df.to_dict("records")
                     ))
-            except Exception:
-                st.info("No pending bets.")
+            except Exception as e:
+                st.error(f"Could not read pending bets: {e}")
 
         with ui_card("gdcard_my_chart"):
             section("My Cumulative Profit")
@@ -1744,8 +1760,8 @@ def page_my_bets():
                     chart_df["cumulative_profit"] = chart_df["profit_loss"].cumsum()
                     theme.profit_chart(chart_df[["resolved_at", "cumulative_profit"]], "resolved_at",
                                        "cumulative_profit", "T", "Resolved")
-            except Exception:
-                st.info("Chart will populate as your bets are resolved.")
+            except Exception as e:
+                st.error(f"Could not draw the profit chart: {e}")
 
     with col_right, ui_card("gdcard_my_history"):
         section("Bet History")
@@ -1766,8 +1782,8 @@ def page_my_bets():
                         f'<span class="{money_class(profit)}">{esc(_money(profit or 0))}</span></span></div>'
                     )
                 html_block("".join(rows_html))
-        except Exception:
-            st.info("No bet history available.")
+        except Exception as e:
+            st.error(f"Could not read bet history: {e}")
 
 
 def page_ai_analyst():

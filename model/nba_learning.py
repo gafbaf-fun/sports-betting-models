@@ -59,7 +59,7 @@ def learn_from_completed_games(days_back=7, verbose=True):
             "away_team": away_team, "home_score": int(hs), "away_score": int(as_), "winner": actual_winner,
         }, conn)
 
-        pred = predict_game(team_to_abbrev(home_team), team_to_abbrev(away_team), team_stats_df)
+        pred = predict_game(team_to_abbrev(home_team), team_to_abbrev(away_team), team_stats_df, game_date=game_date)
         if not pred or "error" in pred:
             stats["skipped"] += 1
             continue

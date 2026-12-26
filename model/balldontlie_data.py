@@ -4,6 +4,7 @@ Primary data source for games, player box scores, season averages, and injuries.
 """
 from datetime import datetime, timedelta
 import os
+import re
 import sys
 import time
 import pandas as pd
@@ -193,10 +194,7 @@ def fetch_injuries():
             player = inj.player
             days_until = None
             if inj.return_date:
-                try:
-                    days_until = (pd.to_datetime(inj.return_date) - now).days
-                except Exception:
-                    pass
+                days_until = _days_until_return(inj.return_date, now)
             records.append({
                 "player_id": player.id,
                 "player_name": f"{player.first_name} {player.last_name}",
@@ -210,6 +208,21 @@ def fetch_injuries():
     except Exception as e:
         print(f"Error fetching injuries: {e}")
     return pd.DataFrame(records)
+
+
+def _days_until_return(return_date, now):
+    """Days from now to a return date, which may have no year ("Nov 17"); None if unreadable."""
+    try:
+        return (pd.to_datetime(return_date) - now).days
+    except Exception:
+        pass
+    try:
+        when = pd.to_datetime(f"{return_date} {now.year}")
+        if (when - now).days < -180:  # "Jan 5" read in December is next year
+            when += pd.DateOffset(years=1)
+        return (when - now).days
+    except Exception:
+        return None
 
 
 def get_team_injury_impact(team_abbrev, injuries_df=None, team_stats_df=None):
@@ -240,7 +253,7 @@ def get_team_injury_impact(team_abbrev, injuries_df=None, team_stats_df=None):
         pos = inj.get("position") or ""
         pos_mult = 1.2 if "G" in pos else (1.0 if "F" in pos else 0.9)
         desc = (inj.get("description") or "").lower()
-        star_mult = 1.3 if any(w in desc for w in ("star", "all-star", "starter", "key")) else 1.0
+        star_mult = 1.3 if re.search(r"\b(star|starter|key)\b", desc) else 1.0
         total_impact += base * pos_mult * star_mult
 
     return min(total_impact, 0.08)

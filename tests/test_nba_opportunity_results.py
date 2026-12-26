@@ -399,7 +399,8 @@ class GradeMissingEventsTests(unittest.TestCase):
             r["game_id"] for r in _rows(db)
             if r["actual_result"] in (None, "PENDING")
         }
-        self.assertEqual(pending_games, {"espn_402003"})
+        # The oldest and the newest are tried, so stuck old events can't block new ones.
+        self.assertEqual(pending_games, {"espn_402002"})
 
     def test_eastern_date_and_espn_sync_patch_target(self):
         db = make_db()

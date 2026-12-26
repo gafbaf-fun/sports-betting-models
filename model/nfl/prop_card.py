@@ -2427,9 +2427,13 @@ def main(argv=None):
                 season=args.season, week=args.week, season_type=args.season_type,
                 source=args.source, save_snapshots=bool(args.snapshots),
             )
+            from model.daily_bet_tracker import load_ledger
+            season_week = _season_week_of(scored)
             card = assemble_nfl_prop_card(
                 scored, bankroll=args.bankroll, max_picks=max_picks, min_ev=args.min_ev,
                 max_per_player=args.max_per_player, max_per_game=args.max_per_game,
+                existing_week_stake=(_week_prop_stake(load_ledger().get("bets") or [], season_week)
+                                     if season_week else 0.0),
             )
             if args.save:
                 print(f"Saved prop card to {save_nfl_prop_card(card)}")

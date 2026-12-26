@@ -15,6 +15,7 @@ from streamlit.testing.v1 import AppTest
 from dashboard import nfl_views
 from model import ai_analyst
 from model import daily_bet_tracker
+from tests.temp_database import TempDatabase
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FUTURE_ISO = (datetime.now(timezone.utc) + timedelta(days=9)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -413,7 +414,7 @@ class TestF4bEvText(unittest.TestCase):
         self.assertEqual(rows[1]["EV"], "+7.0%")
 
 
-class TestF4cAnalystStaleSlate(unittest.TestCase):
+class TestF4cAnalystStaleSlate(TempDatabase, unittest.TestCase):
     def tearDown(self):
         _restore_modules()
 

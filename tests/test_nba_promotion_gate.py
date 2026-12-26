@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import joblib
 import numpy as np
@@ -223,6 +224,14 @@ class TestNbaCommonModelFiles(unittest.TestCase):
 
 
 class TestRunPromotionGateFailClosed(unittest.TestCase):
+    def setUp(self):
+        # The gate leaves a lock file beside models_dir, so keep every temp folder inside one.
+        outer = tempfile.TemporaryDirectory()
+        self.addCleanup(outer.cleanup)
+        patcher = mock.patch.object(tempfile, "tempdir", outer.name)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_no_incumbent_models(self):
         with tempfile.TemporaryDirectory() as tmp:
             res = run_nba_promotion_gate(models_dir=tmp, games_df=pd.DataFrame(), box_df=pd.DataFrame())

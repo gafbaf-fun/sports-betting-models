@@ -1117,7 +1117,7 @@ def _bet_taken_prob(bet):
     return None
 
 
-def _logged_bet_rows(bets, movement, snapshot_game_ids):
+def _logged_bet_rows(bets, movement, snapshot_game_ids, finals):
     rows = []
     for bet in bets:
         market = str(bet.get("bet_type") or "").strip().lower()
@@ -1134,9 +1134,13 @@ def _logged_bet_rows(bets, movement, snapshot_game_ids):
         side = _bet_side(bet, home, away)
         if side is None:
             continue
+        final_row = finals.get(game_id)
+        is_final = final_row is not None
+        official = final_row or {}
         if market == "spread":
             line = _finite(bet.get("line"))
-            close_spread = _finite(move.get("close_spread"))
+            close_spread = _resolve_number(move, "open_spread", "close_spread",
+                                           _finite(official.get("spread_line")), is_final)[1]
             if line is None or close_spread is None or side not in ("home", "away"):
                 continue
             # Ledger spread lines are the bettor's number (away +3 is stored as +3).
@@ -1151,7 +1155,8 @@ def _logged_bet_rows(bets, movement, snapshot_game_ids):
             clv_prob = None
         elif market == "total":
             line = _finite(bet.get("line"))
-            close_total = _finite(move.get("close_total"))
+            close_total = _resolve_number(move, "open_total", "close_total",
+                                          _finite(official.get("total_line")), is_final)[1]
             if line is None or close_total is None or side not in ("over", "under"):
                 continue
             open_line = float(line)
@@ -1160,7 +1165,7 @@ def _logged_bet_rows(bets, movement, snapshot_game_ids):
             clv_prob = None
         else:
             taken_prob = _bet_taken_prob(bet)
-            close_devig = _finite(move.get("close_home_devig"))
+            close_devig = (_resolve_moneyline(move, final_row, is_final) or (None, None))[1]
             if taken_prob is None or close_devig is None or side not in ("home", "away"):
                 continue
             open_line = float(taken_prob)
@@ -1280,7 +1285,7 @@ def compute_clv_report(season=None, week=None, db_path=None, ledger_path=None):
             details["moneyline"].append(row)
 
     bets, ledger_error = _load_nfl_bets(ledger_path)
-    logged_rows = _logged_bet_rows(bets, movement, snapshot_game_ids)
+    logged_rows = _logged_bet_rows(bets, movement, snapshot_game_ids, finals)
     logged_by_market = {market: [row for row in logged_rows if row["bet_type"] == market] for market in MARKETS}
 
     seasons = [row.get("season") for row in movement_rows if row.get("season") is not None]

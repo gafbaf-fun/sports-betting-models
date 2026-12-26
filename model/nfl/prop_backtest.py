@@ -310,8 +310,6 @@ def _load_snapshots(db_path):
             return pd.DataFrame()
         conn.row_factory = sqlite3.Row
         return pd.DataFrame([dict(r) for r in conn.execute("SELECT * FROM nfl_prop_snapshots")])
-    except Exception:
-        return pd.DataFrame()
     finally:
         conn.close()
 

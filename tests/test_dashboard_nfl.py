@@ -14,6 +14,7 @@ from streamlit.testing.v1 import AppTest
 
 from dashboard import nfl_views, theme
 from model.daily_card import american_to_decimal
+from tests.temp_database import TempDatabase
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FUTURE = (datetime.now(timezone.utc) + timedelta(days=9)).replace(microsecond=0)
@@ -591,7 +592,7 @@ nfl_views.render_nfl_card_page(app._render_account_card)
             self.assertIn("signals_disagree", " ".join(frames[0].value["Block Reasons"].astype(str)))
 
 
-class TestNflTeamAndPropsAndAnalyst(_AppTestBase):
+class TestNflTeamAndPropsAndAnalyst(TempDatabase, _AppTestBase):
     def test_team_bets_three_markets(self):
         with tempfile.TemporaryDirectory() as td:
             dialog_path = os.path.join(td, "dialog.json")
@@ -750,7 +751,7 @@ nfl_views.render_nfl_ai_analyst_page(lambda c: "- src")
             self.assertIn("nfl scout", at.session_state["nfl_ai_scout_result"]["text"])
 
 
-class TestMultiSportPages(_AppTestBase):
+class TestMultiSportPages(TempDatabase, _AppTestBase):
     def test_performance_filters_sports(self):
         with tempfile.TemporaryDirectory() as td:
             tracker_path = os.path.join(td, "bet_tracker.json")

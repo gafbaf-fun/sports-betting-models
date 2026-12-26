@@ -652,7 +652,11 @@ def grade_missing_events(db_path=None, *, max_events=None, max_age_days=None,
             groups.setdefault(row["_canonical_game_id"], []).append(row)
         counts["events"] = len(groups)
         counts["events_found"] = len(groups)
-        selected_ids = list(groups.keys())[:max_events_value]
+        selected_ids = list(groups)
+        if len(selected_ids) > max_events_value:
+            # Half oldest, half newest, so old events that never settle can't block new ones.
+            newest = max_events_value // 2
+            selected_ids = selected_ids[:max_events_value - newest] + selected_ids[len(selected_ids) - newest:]
         counts["events_attempted"] = len(selected_ids)
 
         matched_rows = []

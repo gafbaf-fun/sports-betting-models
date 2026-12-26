@@ -123,9 +123,10 @@ class CalibrationTracker:
         return len(self.factors["prob_bin"]) >= 2
 
 
-def update_calibration_if_needed(force=False):
-    """Recalculate calibration factors every N resolved bets (or when forced)."""
-    if not force and get_resolved_bet_count() % CALIBRATION_UPDATE_FREQUENCY != 0:
+def update_calibration_if_needed(force=False, newly_resolved=1):
+    """Recalculate factors when the last ``newly_resolved`` bets passed a multiple of N (or when forced)."""
+    count, every = get_resolved_bet_count(), CALIBRATION_UPDATE_FREQUENCY
+    if not force and count // every == (count - newly_resolved) // every:
         return False
     calibrator = CalibrationTracker()
     calibrator.calculate_all_factors()

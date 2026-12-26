@@ -131,7 +131,7 @@ python3 -m model.nfl.retrain
 
 # Run expanding walk-forward backtests
 python3 -m model.nfl.backtest
-python3 -m model.nfl.prop_backtest
+python3 -m model.nfl.prop_backtest --write-report
 
 # Capture pregame NFL odds, props, and paired receptions study snapshots
 python3 -m model.nfl.clv_tracker --capture --with-props

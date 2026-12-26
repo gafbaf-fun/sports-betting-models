@@ -38,6 +38,9 @@ _TEAM_COL_RENAME = {
 }
 
 
+NETWORK_ERRORS = (requests.exceptions.Timeout, requests.exceptions.ConnectionError)
+
+
 def retry_on_timeout(max_retries=3, delay=5):
     """Decorator to retry NBA API requests on network/timeout errors."""
     def decorator(func):
@@ -47,9 +50,7 @@ def retry_on_timeout(max_retries=3, delay=5):
             for attempt in range(max_retries):
                 try:
                     return func(*args, **kwargs)
-                except (requests.exceptions.ReadTimeout,
-                        requests.exceptions.ConnectionError,
-                        requests.exceptions.Timeout) as e:
+                except NETWORK_ERRORS as e:
                     last_exc = e
                     if attempt < max_retries - 1:
                         wait = delay * (attempt + 1)
@@ -128,6 +129,8 @@ def fetch_game_results(game_date=None):
                 "winner": ha if hs > as_ else aa, "status": "Final",
             })
         return pd.DataFrame(results)
+    except NETWORK_ERRORS:
+        raise  # retried by the decorator
     except Exception as e:
         print(f"Error fetching game results: {e}")
         return pd.DataFrame()
@@ -136,7 +139,11 @@ def fetch_game_results(game_date=None):
 def fetch_recent_game_results(days=7):
     all_results = []
     for i in range(1, days + 1):
-        res = fetch_game_results((datetime.now() - timedelta(days=i)).strftime("%Y-%m-%d"))
+        try:
+            res = fetch_game_results((datetime.now() - timedelta(days=i)).strftime("%Y-%m-%d"))
+        except NETWORK_ERRORS as e:
+            print(f"Error fetching game results: {e}")
+            break  # the site is down, so don't wait out every other date
         if not res.empty:
             all_results.append(res)
         time.sleep(0.5)
@@ -189,6 +196,8 @@ def _fetch_box_scores_range(start_date, end_date):
             })
             rows.append(rec)
         return pd.DataFrame(rows)
+    except NETWORK_ERRORS:
+        raise  # retried by the decorator
     except Exception as e:
         print(f"Error fetching player stats ({start_date}..{end_date}): {e}")
         return pd.DataFrame()
@@ -197,4 +206,8 @@ def _fetch_box_scores_range(start_date, end_date):
 def fetch_recent_player_box_scores(days=2):
     end_date = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
     start_date = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
-    return _fetch_box_scores_range(start_date, end_date)
+    try:
+        return _fetch_box_scores_range(start_date, end_date)
+    except NETWORK_ERRORS as e:
+        print(f"Error fetching player stats ({start_date}..{end_date}): {e}")
+        return pd.DataFrame()

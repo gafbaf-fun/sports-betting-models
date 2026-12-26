@@ -1730,7 +1730,7 @@ class NFLPropFeatureEngine:
             apply_source(weather_override, True)
 
         # Player-specific convenience fields carried alongside the game.
-        for source in (meta, weather_override if isinstance(weather_override, dict) else {}):
+        for source in (nested_weather, meta, weather_override if isinstance(weather_override, dict) else {}):
             if not isinstance(source, dict):
                 continue
             if _none_if_nan(source.get("is_home")) is not None:

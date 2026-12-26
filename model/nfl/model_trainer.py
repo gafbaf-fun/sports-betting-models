@@ -455,6 +455,14 @@ def _jsonify(value):
     return value
 
 
+def latest_gameday(frame):
+    """Latest ``gameday`` in a training frame as YYYY-MM-DD, or None."""
+    if "gameday" not in frame.columns:
+        return None
+    days = frame["gameday"].dropna().astype(str).str[:10]
+    return str(days.max()) if len(days) else None
+
+
 def dump_json(path, payload):
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(_jsonify(payload), handle, indent=2)
@@ -498,6 +506,7 @@ class NFLSignalATrainer:
             raise ValueError("X, targets, and meta_df must have the same number of rows")
         if "season" not in meta_df.columns or "week" not in meta_df.columns:
             raise ValueError("meta_df must include season and week")
+        self.latest_game_date = latest_gameday(meta_df)
         y_win = np.asarray(y_win, dtype=float)
         y_margin = np.asarray(y_margin, dtype=float)
         y_total = np.asarray(y_total, dtype=float)
@@ -884,6 +893,7 @@ class NFLSignalATrainer:
         dump_json(os.path.join(directory, "nfl_signal_a_metadata.json"), {
             "model": "nfl_signal_a",
             "trained_at": datetime.now(timezone.utc).isoformat(),
+            "latest_game_date": getattr(self, "latest_game_date", None),
             "hyperparams": self.hyperparams,
             "metrics": self.metrics,
             "margin_distribution": self.margin_dist,

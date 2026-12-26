@@ -394,7 +394,7 @@ def main(argv=None):
         added = round(float(balance) - float(args.set), 2)
         if include_pending and added > 0:
             print(
-                f"DraftKings balance ${args.set:,.2f} + ${added:,.2f} open NBA stakes "
+                f"DraftKings balance ${args.set:,.2f} + ${added:,.2f} open stakes "
                 f"= ${balance:,.2f}"
             )
         elif include_pending:
@@ -403,7 +403,7 @@ def main(argv=None):
             print(f"Balance set to ${balance:,.2f} (tonight's bets treated as paid; "
                   f"${added:,.2f} in future-dated open stakes added)")
         else:
-            print(f"Balance set to ${balance:,.2f} (open NBA stakes not added)")
+            print(f"Balance set to ${balance:,.2f} (open stakes not added)")
         return 0
     if args.adjust is not None:
         if not args.reason:

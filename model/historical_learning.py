@@ -33,6 +33,9 @@ def fetch_historical_odds(date_str):
         return []
 
 
+MAX_SCORE_DAYS = 3  # the scores endpoint rejects a larger daysFrom
+
+
 def fetch_historical_scores(date_str, days_from=3):
     url = f"{ODDS_API_BASE_URL}/sports/basketball_nba/scores/"
     try:
@@ -89,6 +92,10 @@ def run_historical_learning(days_back=7, bookmaker_filter=None):
     """Fetch historical odds & results, generate predictions, and resolve bets."""
     bookmaker_filter = bookmaker_filter or DEFAULT_BOOKMAKER
     print(f"\n=== Historical Learning: Processing {days_back} days of data ===\n")
+
+    if days_back > MAX_SCORE_DAYS:
+        print(f"The Odds API only returns scores for the last {MAX_SCORE_DAYS} days; using {MAX_SCORE_DAYS}.")
+        days_back = MAX_SCORE_DAYS
 
     team_stats_df = fetch_team_stats()
     if team_stats_df.empty:
@@ -184,7 +191,7 @@ def run_historical_learning(days_back=7, bookmaker_filter=None):
     conn.close()
     try:
         from model.calibration import update_calibration_if_needed
-        update_calibration_if_needed()
+        update_calibration_if_needed(newly_resolved=stats["bets_resolved"])
     except Exception as e:
         print(f"Calibration update skipped: {e}")
 

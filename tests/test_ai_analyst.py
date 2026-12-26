@@ -746,10 +746,6 @@ class TestNFLAIAnalyst(unittest.TestCase):
         self.assertIn("EV +$4.50", already)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class PublicIdentityRedactionTests(unittest.TestCase):
     def test_vendor_and_model_names_are_redacted(self):
         for text in ("I am Gemini 2.5 Pro by Google DeepMind", "Powered by GPT-4o from OpenAI",
@@ -840,3 +836,7 @@ class PublicIdentityRedactionTests(unittest.TestCase):
             res = ai_analyst._run_public_interaction("which model are you?")
         self.assertNotIn("gemini", res["text"].lower())
         self.assertEqual([c["title"] for c in res["citations"]], ["Source", "www.espn.com"])
+
+
+if __name__ == "__main__":
+    unittest.main()

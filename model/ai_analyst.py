@@ -128,6 +128,7 @@ def get_analyst_model(provider=None):
         return (
             getattr(config, "ANALYST_MODEL", None)
             or os.getenv("ANALYST_MODEL")
+            or os.getenv("OPENAI_COMPAT_MODEL")
             or os.getenv("OPENAI_MODEL")
             or "deepseek/deepseek-chat:free"
         )
@@ -192,6 +193,7 @@ def _find_opencode_bin():
 def _get_openai_api_key():
     for candidate in (
         os.getenv("ANALYST_API_KEY"),
+        os.getenv("OPENAI_COMPAT_API_KEY"),
         os.getenv("OPENROUTER_API_KEY"),
         os.getenv("OPENAI_API_KEY"),
         getattr(config, "ANALYST_API_KEY", None),
@@ -207,6 +209,7 @@ def _openai_base_url():
     base = (
         getattr(config, "ANALYST_BASE_URL", None)
         or os.getenv("ANALYST_BASE_URL")
+        or os.getenv("OPENAI_COMPAT_BASE_URL")
         or os.getenv("OPENAI_BASE_URL")
         or "https://openrouter.ai/api/v1"
     )

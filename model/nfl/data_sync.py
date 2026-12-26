@@ -49,6 +49,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
+from datetime import datetime
 
 import numpy as np
 import pandas as pd
@@ -369,7 +370,9 @@ def sync_nflverse_cache(cache_dir=None, seasons=None, current_season=None, force
         seasons, include_players=include_players, players_only=players_only
     ):
         path = os.path.join(cache_dir, filename)
-        rolling = season is None or season >= current_season
+        # A past season's file fetched before that season ended still lacks its last games.
+        rolling = season is None or season >= current_season or (
+            os.path.exists(path) and os.path.getmtime(path) < datetime(season + 1, 3, 1).timestamp())
         action, reason = _cache_decision(path, rolling, force, offline, refresh_current, ttl_hours)
         if action == "missing":
             raise FileNotFoundError(f"{filename} is not in {cache_dir} ({reason}). url={url}")

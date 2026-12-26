@@ -298,7 +298,7 @@ def _record_promotion_training(cv_accuracy, training_samples, days_back, mode,
             model_type="date_aligned_team_ensemble",
             training_samples=int(training_samples or 0),
             cv_accuracy=float(_numeric(cv_accuracy) if _numeric(cv_accuracy) is not None else 0.0),
-            lookback_days=int(days_back or 365),
+            lookback_days=int(days_back) if days_back else None,  # None: full history
             notes=" | ".join(notes_parts),
         )
     except Exception as exc:

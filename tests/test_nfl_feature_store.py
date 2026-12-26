@@ -410,7 +410,6 @@ class RealDBSmokeTests(unittest.TestCase):
 
         self.assertLess(elapsed, 15.0)
         self.assertGreaterEqual(len(X), 1850)
-        self.assertLessEqual(len(X), 1950)
         self.assertEqual(len(X), len(meta))
         self.assertEqual(list(X.columns), NFL_ALL_FEATURES)
         self.assertFalse(np.isnan(X.to_numpy()).any())

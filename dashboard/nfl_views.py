@@ -1655,11 +1655,11 @@ def compute_nfl_prop_week_stake(bets, season, week):
 
 
 def load_existing_nfl_prop_week_stake(season, week):
-    """Existing-week stake from the shared ledger (read-only)."""
+    """Existing-week stake from the shared ledger (read-only), or None if it can't be read."""
     try:
         ledger = daily_bet_tracker.load_ledger()
     except Exception:
-        return 0.0
+        return None
     bets = []
     if isinstance(ledger, dict):
         bets = ledger.get("bets") or []
@@ -2245,6 +2245,9 @@ def render_nfl_player_props_page(show_bet_dialog_fn=None, render_account_card_fn
         season = scored.get("season")
         week = scored.get("week")
         existing_stake = load_existing_nfl_prop_week_stake(season, week)
+        if existing_stake is None:
+            st.warning("The bet ledger could not be read, so props already logged this week are not "
+                       "counted against the weekly cap below.")
         card = {}
         if scored:
             try:
@@ -2517,8 +2520,10 @@ def render_nfl_ai_analyst_page(citation_md_fn):
     refresh_tick = int(st.session_state.get("card_refresh_tick", 0))
     try:
         scored, _src = _get_scored_nfl_slate_cached(refresh_tick, refresh_tick == 0)
-    except Exception:
-        scored = {}
+        slate_failed = False
+    except Exception as exc:
+        st.error(f"Could not load the NFL slate: {exc}. You can still scout a matchup by hand.")
+        scored, slate_failed = {}, True
     scored = scored or {}
     games = [g for g in (scored.get("games") or []) if isinstance(g, dict)]
     injuries_by_team = scored.get("injuries") or {}
@@ -2605,11 +2610,13 @@ def render_nfl_ai_analyst_page(citation_md_fn):
     with col_brief, ui_card("gdcard_nfl_ai_brief"):
         section("This Week's NFL Slate Briefing")
         st.caption(
+            "The slate did not load, so there is nothing to brief." if slate_failed else
             f"{len(ev_bets)} +EV moneylines | {len(spread_ev_bets)} +EV spreads | "
             f"{len(total_ev_bets)} +EV totals"
             + (f" | {prop_leans_count} NFL prop leans (INFO-ONLY)" if prop_leans_count else "")
         )
-        if st.button("Generate Slate Briefing", width="stretch", type="primary", key="nfl_ai_brief_btn"):
+        if st.button("Generate Slate Briefing", width="stretch", type="primary", key="nfl_ai_brief_btn",
+                     disabled=slate_failed):
             with st.spinner("Analyzing this week's NFL slate..."):
                 try:
                     perf = None

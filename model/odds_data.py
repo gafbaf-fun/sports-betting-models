@@ -42,8 +42,9 @@ def _get_player_team_lookup():
                         lookup[normalize_player_name(name)] = team
         finally:
             conn.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"Player team lookup failed, will retry: {exc}")
+        return lookup
     _PLAYER_TEAM_CACHE = lookup
     return lookup
 

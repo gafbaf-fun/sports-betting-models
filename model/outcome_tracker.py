@@ -148,6 +148,8 @@ def _evaluate_bet(bet, conn, player_stats_index, is_user=False):
             return None
         stat_row = matches[0][1]
         actual = stat_row.get(stat_col, 0) or 0
+        if prediction in ("over", "under") and actual == line:
+            return "push"
         if prediction == "over":
             return actual > line
         if prediction == "under":
@@ -221,7 +223,7 @@ def _resolve_pending_table(is_user=False):
     if not is_user and resolved_count > 0:
         try:
             from model.calibration import update_calibration_if_needed
-            update_calibration_if_needed()
+            update_calibration_if_needed(newly_resolved=resolved_count)
         except Exception:
             pass
 
