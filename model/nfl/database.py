@@ -230,9 +230,6 @@ _CONFLICT_KEYS = {
 _TEAM_COLUMNS = ("home_team", "away_team", "team", "opponent")
 
 
-# ---------------------------------------------------------------------------
-# Connection management
-# ---------------------------------------------------------------------------
 def _resolve_path(db_path=None):
     return db_path or config.NFL_DATABASE_PATH
 
@@ -299,9 +296,6 @@ def _table_columns(conn, table):
     return [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
 
 
-# ---------------------------------------------------------------------------
-# Row normalization
-# ---------------------------------------------------------------------------
 def _clean_value(value):
     """Convert pandas/numpy scalars and NaN/NaT to plain Python / None for sqlite."""
     if value is None or value is pd.NaT:
@@ -312,11 +306,8 @@ def _clean_value(value):
         value = value.item()
     if isinstance(value, float) and not math.isfinite(value):
         return None
-    try:
-        if pd.isna(value) is True:
-            return None
-    except (TypeError, ValueError):
-        pass
+    if pd.isna(value) is True:
+        return None
     return value
 
 
@@ -379,9 +370,6 @@ def _upsert(table, rows, conn=None, db_path=None):
     return written
 
 
-# ---------------------------------------------------------------------------
-# Upsert / save helpers
-# ---------------------------------------------------------------------------
 def upsert_games(games, conn=None, db_path=None):
     """Upsert schedule/result rows into ``nfl_games`` (keyed by ``game_id``).
 
@@ -539,8 +527,6 @@ def save_prop_snapshots(snapshots, conn=None, db_path=None):
             rec["under_implied_prob"] = _american_to_implied(rec.get("under_price"))
         rec["is_alternate"] = _norm_int_flag(rec.get("is_alternate"), default=0)
         rec["odds_estimated"] = _norm_int_flag(rec.get("odds_estimated"), default=0)
-        # An explicit ``line`` is kept as supplied, but normalize integral
-        # floats coming from pandas so 0.5 stays 0.5 etc. via _clean_value in _upsert.
         records.append(rec)
     return _upsert("nfl_prop_snapshots", records, conn, db_path)
 
@@ -557,18 +543,6 @@ def _round_features(features):
         elif value is not None:
             out[str(key)] = value
     return out
-
-
-def serialize_features_json(features):
-    """Compact JSON string of model-input features (rounded to 4 dp), or None."""
-    if features is None:
-        return None
-    if isinstance(features, str):
-        return features or None
-    import json as _json
-
-    rounded = _round_features(features)
-    return _json.dumps(rounded, sort_keys=True, separators=(",", ":")) if rounded else None
 
 
 def _feature_hashes(features):
@@ -634,29 +608,6 @@ def load_feature_sets(conn=None, db_path=None):
     return out
 
 
-# Backwards-compatible alias
-reconstruct_feature_dicts = load_feature_sets
-
-
-def get_feature_dict(conn, feature_hash):
-    if not feature_hash:
-        return {}
-    row = conn.execute(
-        "SELECT s.columns_json, f.values_json FROM nfl_feature_sets f "
-        "LEFT JOIN nfl_feature_schemas s ON s.schema_hash = f.schema_hash WHERE f.feature_hash = ?",
-        (feature_hash,),
-    ).fetchone()
-    if row is None:
-        return {}
-    import json as _json
-    try:
-        cols = _json.loads(row[0]) if row[0] else []
-        vals = _json.loads(row[1]) if row[1] else []
-    except ValueError:
-        return {}
-    return {col: (vals[i] if i < len(vals) else None) for i, col in enumerate(cols)}
-
-
 def _extract_features(record):
     """Pop features/features_json/feature_hash from a record; return (features, hash)."""
     record = dict(record)
@@ -682,8 +633,6 @@ def _insert_prediction(conn, prediction):
     rec = _normalize_record(rec_in, allowed)
     if fh is not None and "feature_hash" in allowed:
         rec["feature_hash"] = fh
-    if not rec:
-        raise ValueError("save_prediction: no valid nfl_predictions columns supplied")
     cols = list(rec.keys())
     cur = conn.execute(
         f"INSERT INTO nfl_predictions ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
@@ -726,16 +675,8 @@ def _insert_prop_predictions(conn, records):
             rec_in["line_kind"] = "synthetic" if rec_in.get("source") == "backtest" else "book"
         if fh is not None and "feature_hash" in allowed:
             rec_in["feature_hash"] = fh
-        cleaned = {}
-        for key, value in rec_in.items():
-            if key not in allowed:
-                continue
-            value = _clean_value(value)
-            if key in _TEAM_COLUMNS and value is not None:
-                value = normalize_nfl_team_abbrev(value) or str(value).strip().upper()
-            cleaned[key] = value
-        if not cleaned:
-            continue
+        cleaned = _normalize_record(rec_in, allowed)
+        cleaned["created_at"] = _clean_value(rec_in["created_at"])
         # Live skip-unchanged: same (game, player, prop) with same line/prices/features.
         if cleaned.get("source") == "live":
             prev = conn.execute(
@@ -788,9 +729,6 @@ def save_prop_predictions(rows, conn=None, db_path=None):
     return written
 
 
-# ---------------------------------------------------------------------------
-# Query helpers
-# ---------------------------------------------------------------------------
 def _seq(value):
     if value is None:
         return None

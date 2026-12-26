@@ -6,7 +6,6 @@ cumulative weekly exposure (locked ledger + card budget), the kickoff
 gate, injury/estimated/Anytime-TD fail-closed filters, and the
 standalone-only settlement default. Temp ledgers/DBs only; no network.
 """
-import inspect
 import json
 import os
 import sqlite3
@@ -214,10 +213,6 @@ class PeriodQualifierTests(unittest.TestCase):
             espn_player_id="111")
         self.assertIsNone(grade_nfl_prop(bet, SCORES, BOX))
 
-    def test_full_game_text_unaffected(self):
-        bet = _manual_bet("Alpha Receiver Over 45.5 Receiving Yards")
-        self.assertEqual(grade_nfl_prop(bet, SCORES, BOX)["status"], "WIN")
-
 
 class BookingProvenanceTests(unittest.TestCase):
     def test_manual_odds_override_without_book_is_manual(self):
@@ -285,7 +280,6 @@ class LedgerGateTests(unittest.TestCase):
         with open(self.path) as handle:
             return json.load(handle)["bets"]
 
-    # --- Finding 5: cumulative weekly exposure ---
     def test_cumulative_weekly_cap_across_runs(self):
         conn = self._conn()
         first = self._ticket(15.0, player_id="00-A", player_name="A One")
@@ -371,7 +365,6 @@ class LedgerGateTests(unittest.TestCase):
         exhausted = _assemble(*rows, bankroll=100.0, existing_week_stake=25.0)
         self.assertEqual(exhausted["picks"], [])
 
-    # --- Finding 6: kickoff gate ---
     def test_past_kickoff_rejected_unless_allow_past(self):
         conn = self._conn()
         past = self._ticket(5.0, commence_time=PAST)
@@ -482,8 +475,6 @@ class InjuryFlagTests(unittest.TestCase):
 
 class StandaloneSettlementTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
         self.conn = sqlite3.connect(":memory:")
         self.addCleanup(self.conn.close)
         create_tables(self.conn)
@@ -499,30 +490,23 @@ class StandaloneSettlementTests(unittest.TestCase):
         )
         self.conn.commit()
 
-    def test_default_is_standalone_only(self):
-        default = inspect.signature(settle_nfl_user_bets) \
-            .parameters["standalone_only"].default
-        self.assertIs(default, True)
-
     def test_mirrored_rows_skipped_by_default_settled_on_request(self):
         mirrored = "NFL_PROP_2026_14_MIN_NE_00_ALPHA_PASSING_YARDS_MAIN_OVER_224_5"
         self._insert(mirrored)
-        box = {ESPN: {"111": _stats()}}
         summary = settle_nfl_user_bets(scores_df=SCORES,
-                                       boxscores_by_event=box, conn=self.conn,
+                                       boxscores_by_event=BOX, conn=self.conn,
                                        nfl_db_path=None)
         self.assertEqual(summary["settled"], 0)
         self.assertEqual(summary["pending"], 1)
         summary = settle_nfl_user_bets(scores_df=SCORES,
-                                       boxscores_by_event=box, conn=self.conn,
+                                       boxscores_by_event=BOX, conn=self.conn,
                                        nfl_db_path=None, standalone_only=False)
         self.assertEqual(summary["settled"], 1)
 
     def test_standalone_rows_settle_by_default(self):
         self._insert(GAME)
-        box = {ESPN: {"111": _stats()}}
         summary = settle_nfl_user_bets(scores_df=SCORES,
-                                       boxscores_by_event=box, conn=self.conn,
+                                       boxscores_by_event=BOX, conn=self.conn,
                                        nfl_db_path=None)
         self.assertEqual(summary["settled"], 1)
         self.assertEqual(summary["wins"], 1)

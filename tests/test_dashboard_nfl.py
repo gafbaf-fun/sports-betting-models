@@ -10,6 +10,8 @@ import os
 import tempfile
 import unittest
 
+from streamlit.testing.v1 import AppTest
+
 from dashboard import nfl_views, theme
 from model.daily_card import american_to_decimal
 
@@ -185,10 +187,7 @@ def team_scored():
 def _markdown(at):
     parts = [getattr(el, "value", "") or "" for el in list(at.markdown) + list(at.warning) + list(at.info)]
     for frame in list(at.dataframe):
-        try:
-            parts.append(frame.value.to_string())
-        except Exception:
-            parts.append(str(getattr(frame, "value", "")))
+        parts.append(frame.value.to_string())
     return "\n".join(parts)
 
 
@@ -203,8 +202,6 @@ class TestNflPureHelpers(unittest.TestCase):
         self.assertIn(".gd-pill.nfl", css)
         self.assertIn(".gd-pill.warn", css)
         self.assertIn(".st-key-gd_sport_switcher", css)
-        self.assertTrue(callable(theme.inject_theme))
-        self.assertTrue(callable(theme.pill))
 
     def test_weather_badge_dome_outdoor_and_empty(self):
         dome = nfl_views.format_nfl_weather_badge({"indoor": True, "weather": {"temp": 10, "wind": 20}})
@@ -406,25 +403,13 @@ class TestNflPureHelpers(unittest.TestCase):
         )
 
 
-def _apptest():
-    try:
-        from streamlit.testing.v1 import AppTest
-        return AppTest
-    except Exception as exc:  # pragma: no cover
-        raise unittest.SkipTest(f"AppTest unavailable: {exc}")
-
-
 # Every module attribute the AppTest scripts in this file may monkeypatch.
 # Scripts run in-process, so a leaked stub silently poisons later test
 # files (e.g. tests.test_ai_analyst run after this file).
 _SNAPSHOT_SPECS = (
     ("dashboard.nfl_views", (
         "load_nfl_scored_slate", "save_nfl_scored_slate", "score_nfl_slate",
-        "assemble_nfl_card", "log_nfl_card_bets",
         "score_nfl_props_slate", "save_nfl_scored_props",
-        "assemble_nfl_prop_card", "log_nfl_prop_bet",
-        "_get_scored_nfl_props_cached", "_get_scored_nfl_slate_cached",
-        "_score_nfl_props_live_cached", "_assemble_nfl_prop_card_cached",
         "NFL_SCORED_PROPS_PATH",
     )),
     ("model.ai_analyst", (
@@ -453,13 +438,8 @@ class _AppTestBase(unittest.TestCase):
         super().setUp()
         snapshots = []
         for module_name, names in _SNAPSHOT_SPECS:
-            try:
-                module = importlib.import_module(module_name)
-            except Exception:
-                continue
+            module = importlib.import_module(module_name)
             for name in names:
-                if not hasattr(module, name):
-                    continue
                 value = getattr(module, name)
                 if isinstance(value, set):  # e.g. database._INITIALIZED_DBS
                     value = set(value)
@@ -479,24 +459,15 @@ class _AppTestBase(unittest.TestCase):
 
     @staticmethod
     def _clear_prop_caches():
-        for fn_name in (
-            "_assemble_nfl_prop_card_cached", "_score_nfl_props_live_cached",
-            "_get_scored_nfl_slate_cached",
+        for cached in (
+            nfl_views._assemble_nfl_prop_card_cached, nfl_views._score_nfl_props_live_cached,
+            nfl_views._get_scored_nfl_slate_cached,
         ):
-            clear = getattr(getattr(nfl_views, fn_name, None), "clear", None)
-            if callable(clear):
-                try:
-                    clear()
-                except Exception:
-                    pass
-        registry = getattr(nfl_views, "_PROP_SLATE_REGISTRY", None)
-        if isinstance(registry, dict):
-            registry.clear()
+            cached.clear()
 
 
 class TestNflCardPage(_AppTestBase):
     def test_consensus_card_edits_and_log(self):
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             prefs_path = os.path.join(td, "dashboard_prefs.json")
             account_path = os.path.join(td, "account.json")
@@ -533,7 +504,6 @@ def _no_score(**kwargs):
 nfl_views.load_nfl_scored_slate = _load
 nfl_views.score_nfl_slate = _no_score
 nfl_views.save_nfl_scored_slate = lambda scored: None
-app._render_account_card() if False else None
 nfl_views.render_nfl_card_page(app._render_account_card)
 """
             at = AppTest.from_string(script, default_timeout=90).run()
@@ -585,7 +555,6 @@ nfl_views.render_nfl_card_page(app._render_account_card)
             self.assertNotIn("nfl_card_bankroll", saved)
 
     def test_empty_consensus_shows_leans(self):
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             prefs_path = os.path.join(td, "prefs.json")
             account_path = os.path.join(td, "account.json")
@@ -624,7 +593,6 @@ nfl_views.render_nfl_card_page(app._render_account_card)
 
 class TestNflTeamAndPropsAndAnalyst(_AppTestBase):
     def test_team_bets_three_markets(self):
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             dialog_path = os.path.join(td, "dialog.json")
             script = f"""
@@ -660,7 +628,6 @@ nfl_views.render_nfl_team_bets_page(_dialog)
             self.assertAlmostEqual(info["model_ev"], 0.08)
 
     def test_player_props_informational_empty_state(self):
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             tracker_path = os.path.join(td, "bet_tracker.json")
             slate_path = os.path.join(td, "nfl_scored_props.json")  # missing: no-slate state
@@ -693,7 +660,6 @@ nfl_views.render_nfl_player_props_page(lambda info: None, lambda: 200.0)
             self.assertTrue(any(b.label == "Refresh props" for b in at.button))
 
     def test_ai_analyst_uses_nfl_and_leaves_nba_state(self):
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             log_path = os.path.join(td, "ai_log.json")
             game_repr = repr(_game())
@@ -786,7 +752,6 @@ nfl_views.render_nfl_ai_analyst_page(lambda c: "- src")
 
 class TestMultiSportPages(_AppTestBase):
     def test_performance_filters_sports(self):
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             tracker_path = os.path.join(td, "bet_tracker.json")
             account_path = os.path.join(td, "account.json")
@@ -842,7 +807,6 @@ app.page_performance()
             self.assertNotIn("KC ML pending", text)
 
     def test_my_bets_filters_and_both_settlers(self):
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             tracker_path = os.path.join(td, "bet_tracker.json")
             account_path = os.path.join(td, "account.json")
@@ -954,7 +918,6 @@ app.page_my_bets()
             self.assertNotIn("Chiefs", text)
 
     def test_page_card_routes_on_sport(self):
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             prefs_path = os.path.join(td, "prefs.json")
             account_path = os.path.join(td, "account.json")
@@ -992,7 +955,6 @@ app.page_card()
 """
             at = AppTest.from_string(script, default_timeout=90).run()
             self.assertEqual(_exceptions(at), [])
-            self.assertIsNotNone(at.slider(key="card_bankroll"))
             at.slider(key="card_bankroll").set_value(80).run()
             self.assertEqual(at.slider(key="card_bankroll").value, 80)
 
@@ -1011,7 +973,6 @@ app.page_card()
 
 class TestAuditRegressions(_AppTestBase):
     def test_team_bets_best_ev_follows_scope_and_market(self):
-        AppTest = _apptest()
         today = datetime.now(nfl_views._ET).strftime("%Y-%m-%d")
         today_pick = _candidate("today-g", "spread", "home", 0.12, "BUF -3.5", game_date=today)
         later_pick = _candidate("later-g", "moneyline", "away", 0.40, "NYJ ML", game_date="2099-01-01")
@@ -1056,9 +1017,6 @@ nfl_views.render_nfl_team_bets_page(lambda info: None)
         self.assertEqual(best.value, "None")
 
     def test_custom_teams_normalize_aliases(self):
-        AppTest = _apptest()
-        import model.ai_analyst as ai
-        saved_ai = (ai.scout_matchup, ai.get_public_analyst_status, ai.get_analyst_status)
         with tempfile.TemporaryDirectory() as td:
             log_path = os.path.join(td, "scout.json")
             script = f"""
@@ -1093,24 +1051,20 @@ nfl_views.NFL_SCORED_PROPS_PATH = {log_path!r} + ".props.json"
 nfl_views.score_nfl_props_slate = lambda **kw: (_ for _ in ()).throw(RuntimeError("network"))
 nfl_views.render_nfl_ai_analyst_page(lambda c: "- src")
 """
-            try:
-                at = AppTest.from_string(script, default_timeout=90).run()
-                self.assertEqual(_exceptions(at), [])
-                at.text_input(key="nfl_ai_custom_away").set_value("wsh").run()
-                at.text_input(key="nfl_ai_custom_home").set_value("lar").run()
-                next(b for b in at.button if b.label == "Scout Matchup").click().run()
-                self.assertEqual(_exceptions(at), [])
-                with open(log_path, encoding="utf-8") as handle:
-                    logged = json.load(handle)
-                self.assertEqual(logged["away"], "WAS")
-                self.assertEqual(logged["home"], "LA")
-                self.assertEqual(logged["injuries"], ["LA", "WAS"])
-                self.assertEqual(at.session_state["nfl_ai_scout_key"], "WAS@LA")
-            finally:
-                ai.scout_matchup, ai.get_public_analyst_status, ai.get_analyst_status = saved_ai
+            at = AppTest.from_string(script, default_timeout=90).run()
+            self.assertEqual(_exceptions(at), [])
+            at.text_input(key="nfl_ai_custom_away").set_value("wsh").run()
+            at.text_input(key="nfl_ai_custom_home").set_value("lar").run()
+            next(b for b in at.button if b.label == "Scout Matchup").click().run()
+            self.assertEqual(_exceptions(at), [])
+            with open(log_path, encoding="utf-8") as handle:
+                logged = json.load(handle)
+            self.assertEqual(logged["away"], "WAS")
+            self.assertEqual(logged["home"], "LA")
+            self.assertEqual(logged["injuries"], ["LA", "WAS"])
+            self.assertEqual(at.session_state["nfl_ai_scout_key"], "WAS@LA")
 
     def test_info_only_card_still_shows_qb_alert(self):
-        AppTest = _apptest()
         script = f"""
 import sys
 sys.path.insert(0, {REPO!r})
@@ -1136,19 +1090,6 @@ nfl_views._render_pick_cards([pick], {{"legs": []}})
         self.assertIn("QB alert", text)
 
     def test_nba_briefing_requests_nba_performance(self):
-        AppTest = _apptest()
-        import dashboard.app as app
-        import model.ai_analyst as ai
-        import model.database as database
-        saved = (
-            database.get_user_performance,
-            app.load_team_data,
-            app.load_slate_injuries,
-            ai.generate_slate_briefing,
-            ai.scout_matchup,
-            ai.get_public_analyst_status,
-            ai.get_analyst_status,
-        )
         with tempfile.TemporaryDirectory() as td:
             flag = os.path.join(td, "perf.json")
             script = f"""
@@ -1173,32 +1114,14 @@ app.load_team_data = lambda: (_ for _ in ()).throw(RuntimeError("offline"))
 app.load_slate_injuries = lambda: {{}}
 app.page_ai_analyst()
 """
-            try:
-                at = AppTest.from_string(script, default_timeout=90).run()
-                self.assertEqual(_exceptions(at), [])
-                next(b for b in at.button if b.label == "Generate Slate Briefing").click().run()
-                self.assertEqual(_exceptions(at), [])
-                with open(flag, encoding="utf-8") as handle:
-                    self.assertEqual(json.load(handle)["sport"], "nba")
-            finally:
-                (
-                    database.get_user_performance,
-                    app.load_team_data,
-                    app.load_slate_injuries,
-                    ai.generate_slate_briefing,
-                    ai.scout_matchup,
-                    ai.get_public_analyst_status,
-                    ai.get_analyst_status,
-                ) = saved
+            at = AppTest.from_string(script, default_timeout=90).run()
+            self.assertEqual(_exceptions(at), [])
+            next(b for b in at.button if b.label == "Generate Slate Briefing").click().run()
+            self.assertEqual(_exceptions(at), [])
+            with open(flag, encoding="utf-8") as handle:
+                self.assertEqual(json.load(handle)["sport"], "nba")
 
     def test_sport_switcher_follows_radio_and_session(self):
-        AppTest = _apptest()
-        import dashboard.app as app
-        page_names = (
-            "page_card", "page_team_bets", "page_player_props",
-            "page_performance", "page_my_bets", "page_ai_analyst",
-        )
-        saved_pages = {name: getattr(app, name) for name in page_names}
         with tempfile.TemporaryDirectory() as td:
             prefs_path = os.path.join(td, "prefs.json")
             script = f"""
@@ -1228,23 +1151,19 @@ app.page_my_bets = page_my_bets
 app.page_ai_analyst = page_ai_analyst
 app.main()
 """
-            try:
-                at = AppTest.from_string(script, default_timeout=90).run()
-                self.assertEqual(_exceptions(at), [])
-                self.assertEqual(at.radio(key="sport_switcher").value, "nba")
-                self.assertEqual(at.session_state["sport"], "nba")
-                at.radio(key="sport_switcher").set_value("nfl").run()
-                self.assertEqual(_exceptions(at), [])
-                self.assertEqual(at.session_state["sport"], "nfl")
-                self.assertEqual(at.radio(key="sport_switcher").value, "nfl")
-                at.session_state["sport"] = "nba"
-                at.run()
-                self.assertEqual(_exceptions(at), [])
-                self.assertEqual(at.session_state["sport"], "nba")
-                self.assertEqual(at.radio(key="sport_switcher").value, "nba")
-            finally:
-                for name, fn in saved_pages.items():
-                    setattr(app, name, fn)
+            at = AppTest.from_string(script, default_timeout=90).run()
+            self.assertEqual(_exceptions(at), [])
+            self.assertEqual(at.radio(key="sport_switcher").value, "nba")
+            self.assertEqual(at.session_state["sport"], "nba")
+            at.radio(key="sport_switcher").set_value("nfl").run()
+            self.assertEqual(_exceptions(at), [])
+            self.assertEqual(at.session_state["sport"], "nfl")
+            self.assertEqual(at.radio(key="sport_switcher").value, "nfl")
+            at.session_state["sport"] = "nba"
+            at.run()
+            self.assertEqual(_exceptions(at), [])
+            self.assertEqual(at.session_state["sport"], "nba")
+            self.assertEqual(at.radio(key="sport_switcher").value, "nba")
 
 
 if __name__ == "__main__":

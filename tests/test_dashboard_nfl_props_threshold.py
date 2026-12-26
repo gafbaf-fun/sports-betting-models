@@ -5,89 +5,29 @@ network. Nothing here touches the real account, ledger, DBs, prefs, models,
 or ``data/nfl_scored_props.json``.
 """
 from datetime import datetime, timedelta, timezone
-import math
 import os
 import tempfile
 import unittest
 
+from streamlit.testing.v1 import AppTest
+
 from dashboard import nfl_views
-from model import daily_bet_tracker
+try:  # discover puts tests/ on sys.path; dotted invocation does not
+    from test_dashboard_nfl_props_cache import (
+        _all_text, _by_prefix, _estimated_row, _exceptions, _restore_modules,
+    )
+except ImportError:  # pragma: no cover
+    from tests.test_dashboard_nfl_props_cache import (
+        _all_text, _by_prefix, _estimated_row, _exceptions, _restore_modules,
+    )
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FUTURE_ISO = (datetime.now(timezone.utc) + timedelta(days=9)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
-_ORIGINAL_VIEWS = {
-    name: getattr(nfl_views, name)
-    for name in ("score_nfl_props_slate", "save_nfl_scored_props",
-                 "assemble_nfl_prop_card", "log_nfl_prop_bet",
-                 "_score_nfl_props_live_cached", "_assemble_nfl_prop_card_cached",
-                 "_get_scored_nfl_props_cached", "_get_scored_nfl_slate_cached")
-}
-_ORIGINAL_PATHS = (nfl_views.NFL_SCORED_PROPS_PATH, daily_bet_tracker.TRACKER_PATH)
-
-
-def _restore_modules():
-    for name, fn in _ORIGINAL_VIEWS.items():
-        setattr(nfl_views, name, fn)
-    nfl_views.NFL_SCORED_PROPS_PATH, daily_bet_tracker.TRACKER_PATH = _ORIGINAL_PATHS
-    for name in ("_assemble_nfl_prop_card_cached", "_score_nfl_props_live_cached"):
-        clear = getattr(getattr(nfl_views, name, None), "clear", None)
-        if callable(clear):
-            try:
-                clear()
-            except Exception:
-                pass
-
 
 def _row(**overrides):
-    row = {
-        "game_id": "2026_15_NYJ_BUF", "nfl_game_id": "2026_15_NYJ_BUF",
-        "season": 2026, "week": 15, "commence_time": FUTURE_ISO,
-        "matchup": "NYJ @ BUF", "player_name": "Josh Allen",
-        "team": "BUF", "opponent": "NYJ", "prop_type": "Passing Yards",
-        "line": 245.5, "display_line": "245.5", "is_alternate": False,
-        "over_only": False, "side": "over",
-        "selection": "Josh Allen Over 245.5 Passing Yards",
-        "model_prob": 0.58, "p_over": 0.58, "p_under": 0.40, "p_push": 0.02,
-        "fair_over_odds": -130, "fair_under_odds": 110, "odds": -115,
-        "over_price": -115, "under_price": -115, "ev": 0.07,
-        "over_ev": 0.07, "under_ev": -0.04,
-        "min_profitable_over_odds": -130.0, "min_profitable_under_odds": 105.0,
-        "pricing_mode": "ESTIMATED_MAIN_ODDS", "pricing_badge": "[EST -115]",
-        "model_status": "INFORMATIONAL-ONLY", "is_informational": True,
-        "odds_estimated": True, "injury_status": "Questionable",
-        "bookmaker": "ESPN", "proj_mean": 252.3, "proj_median": 248.0,
-    }
-    row.update(overrides)
-    return row
-
-
-def _apptest():
-    try:
-        from streamlit.testing.v1 import AppTest
-        return AppTest
-    except Exception as exc:  # pragma: no cover
-        raise unittest.SkipTest(f"AppTest unavailable: {exc}")
-
-
-def _exceptions(at):
-    return [str(e.value) for e in at.exception]
-
-
-def _all_text(at):
-    parts = []
-    for attr in ("markdown", "warning", "info", "error", "success", "caption"):
-        try:
-            elements = getattr(at, attr, []) or []
-        except Exception:
-            elements = []
-        for el in elements:
-            parts.append(getattr(el, "value", "") or "")
-    return "\n".join(parts)
-
-
-def _by_prefix(elements, prefix):
-    return next(el for el in elements if str(getattr(el, "key", "")).startswith(prefix))
+    return _estimated_row(**{"min_profitable_over_odds": -130.0,
+                             "min_profitable_under_odds": 105.0, **overrides})
 
 
 def _odds_keys(at):
@@ -95,9 +35,6 @@ def _odds_keys(at):
 
 
 class TestThresholdHelpers(unittest.TestCase):
-    def tearDown(self):
-        _restore_modules()
-
     def test_over_and_under_sign_formatting(self):
         over = _row(side="over")
         under = _row(side="under", selection="Josh Allen Under 245.5 Passing Yards")
@@ -158,20 +95,20 @@ class TestThresholdHelpers(unittest.TestCase):
     def test_check_text_wording(self):
         row = _row()
         self.assertEqual(
-            nfl_views._prop_threshold_check_text(row, "over", -120),
+            nfl_views._prop_threshold_verdict(row, "over", -120)[1],
             "✓ Beats the model's threshold (-130)",
         )
         self.assertEqual(
-            nfl_views._prop_threshold_check_text(row, "over", -140),
+            nfl_views._prop_threshold_verdict(row, "over", -140)[1],
             "✗ Worse than the model's threshold (-130): below the model's minimum-EV price",
         )
         self.assertEqual(
-            nfl_views._prop_threshold_check_text(row, "under", 110),
+            nfl_views._prop_threshold_verdict(row, "under", 110)[1],
             "✓ Beats the model's threshold (+105)",
         )
-        self.assertEqual(nfl_views._prop_threshold_check_text(row, "over", None), "")
+        self.assertEqual(nfl_views._prop_threshold_verdict(row, "over", None)[1], "")
         self.assertEqual(
-            nfl_views._prop_threshold_check_text(_row(min_profitable_over_odds=None), "over", -120),
+            nfl_views._prop_threshold_verdict(_row(min_profitable_over_odds=None), "over", -120)[1],
             "",
         )
 
@@ -205,7 +142,7 @@ class TestThresholdHelpers(unittest.TestCase):
             self.assertEqual(
                 nfl_views._prop_thresholds_text(row), "Over: bet if better than -130")
             self.assertIsNone(nfl_views._prop_threshold_odds(row, side="under"))
-            self.assertEqual(nfl_views._prop_threshold_check_text(row, "under", -105), "")
+            self.assertEqual(nfl_views._prop_threshold_verdict(row, "under", -105)[1], "")
 
     def test_even_money_and_long_prices(self):
         self.assertTrue(nfl_views._prop_threshold_beats(-100, 100))
@@ -226,7 +163,6 @@ class TestThresholdPageDisplay(unittest.TestCase):
         _restore_modules()
 
     def test_best_props_cards_caption_and_by_game_table(self):
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             slate_path = os.path.join(td, "nfl_scored_props.json")
             tracker_path = os.path.join(td, "bet_tracker.json")
@@ -304,7 +240,6 @@ class TestThresholdLogForm(unittest.TestCase):
         _restore_modules()
 
     def _run_form(self, td, row):
-        AppTest = _apptest()
         tracker_path = os.path.join(td, "bet_tracker.json")
         with open(tracker_path, "w", encoding="utf-8") as handle:
             handle.write('{"bets": []}')

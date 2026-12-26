@@ -36,7 +36,6 @@ column index, so ESPN label reorderings cannot break grading.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
 import json
 import math
 import os
@@ -51,10 +50,11 @@ import pandas as pd
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 import config  # noqa: E402
-from model.daily_card import has_tipped_off  # noqa: E402
+from model.daily_card import _parse_utc, has_tipped_off  # noqa: E402
+from model.espn_odds import _order_over_under  # noqa: E402
 from model.nfl.config import normalize_nfl_team_abbrev  # noqa: E402
 from model.nfl.data_sync import normalize_nfl_player_name  # noqa: E402
-from model.nfl.database import load_player_roster_map, save_prop_snapshots  # noqa: E402
+from model.nfl.database import save_prop_snapshots  # noqa: E402
 from model.nfl.espn_odds import (  # noqa: E402
     _SKIP_STATUSES,
     _canonical_nfl_week,
@@ -73,9 +73,6 @@ except Exception:  # pragma: no cover - requests is a hard dep elsewhere
 
 _SESSION = _requests.Session() if _requests is not None else None
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Canonical constants & mappings
-# ──────────────────────────────────────────────────────────────────────────────
 NFL_PROP_TYPES = (
     "Passing Yards",
     "Rushing Yards",
@@ -86,8 +83,6 @@ NFL_PROP_TYPES = (
 )
 
 ESPN_CORE_NFL_BASE = "https://sports.core.api.espn.com/v2/sports/football/leagues/nfl"
-ESPN_NFL_CORE_BASE = ESPN_CORE_NFL_BASE  # alias matching model.nfl.espn_odds naming
-ESPN_NFL_BASE = "https://site.api.espn.com/apis/site/v2/sports/football/nfl"
 
 BOOKMAKER = "DraftKings"
 PROVIDER_ID = "100"
@@ -235,23 +230,6 @@ def _to_espn_week_and_season_type(season, week, season_type):
     return week, season_type
 
 
-def _parse_commence_dt(value):
-    """Parse an ISO commence_time into an aware datetime, or None."""
-    text = _clean_text(value)
-    if not text:
-        return None
-    try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Small parsing helpers
-# ──────────────────────────────────────────────────────────────────────────────
 def _is_missing(value):
     if value is None:
         return True
@@ -322,43 +300,6 @@ def _parse_int(value):
     return int(number) if number is not None else None
 
 
-def _american_to_implied(price):
-    if price is None:
-        return None
-    try:
-        price = float(price)
-    except (TypeError, ValueError):
-        return None
-    if abs(price) < 100:
-        return None
-    return -price / (-price + 100.0) if price < 0 else 100.0 / (price + 100.0)
-
-
-def _order_over_under(first, second, milestone=None):
-    """
-    ESPN does not label the two sides of a prop; the first is normally the Over.
-    `milestone` is the price of "line + 0.5 or more", which is the same wager as
-    the Over, so swap when the second price is the closer match.
-    (Mirrors model.espn_odds._order_over_under for NBA props.)
-    """
-    if milestone is not None and first is not None and second is not None:
-        target = _american_to_implied(milestone)
-        first_prob = _american_to_implied(first)
-        second_prob = _american_to_implied(second)
-        if target is not None and first_prob is not None and second_prob is not None:
-            if abs(second_prob - target) < abs(first_prob - target):
-                return second, first
-    return first, second
-
-
-def _format_line_value(value):
-    number = float(value)
-    return str(number)
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# HTTP helpers (urllib, mirroring model.nfl.espn_odds)
-# ──────────────────────────────────────────────────────────────────────────────
 def _fetch_json(url, timeout=REQUEST_TIMEOUT, retries=REQUEST_RETRIES):
     """Bounded retry/backoff JSON fetcher with User-Agent."""
     import urllib.error
@@ -491,9 +432,6 @@ def _fetch_prop_items(event_ids):
     return items
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Roster resolution (zero-HTTP via nfl_player_roster_map)
-# ──────────────────────────────────────────────────────────────────────────────
 def _default_db_path(db_path=None):
     if db_path:
         return db_path
@@ -507,45 +445,29 @@ def _default_db_path(db_path=None):
         return db_path
 
 
-def _load_roster_records(db_path=None):
-    """
-    Load ``nfl_player_roster_map`` rows as dicts (strictly read-only).
-
-    When the resolved path exists on disk it is opened ONLY via a
-    ``mode=ro`` SQLite URI and ``[]`` is returned on any error -- this
-    loader must never fall through to ``load_player_roster_map``, which
-    invokes ``create_tables`` / WAL pragmas and would write to the
-    production DB during a read-only smoke run.  A non-existent path
-    (other than ``:memory:``) simply yields ``[]``.  Only ``:memory:``
-    DBs (which cannot be opened read-only from disk) use the regular
-    loader.
-    """
-    path = _default_db_path(db_path)
-    if path and path != ":memory:":
-        if not os.path.exists(path):
-            return []
-        try:
-            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-            try:
-                exists = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' "
-                    "AND name='nfl_player_roster_map'"
-                ).fetchone()
-                if not exists:
-                    return []
-                conn.row_factory = sqlite3.Row
-                return [dict(r) for r in conn.execute("SELECT * FROM nfl_player_roster_map")]
-            finally:
-                conn.close()
-        except Exception:
-            return []
+def _read_only_rows(path, table, query, params=()):
+    """Never fall back to schema-creating loaders that would write to production."""
+    if not path or path == ":memory:" or not os.path.exists(path):
+        return []
     try:
-        frame = load_player_roster_map(db_path=db_path)
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+            ).fetchone():
+                return []
+            conn.row_factory = sqlite3.Row
+            return [dict(row) for row in conn.execute(query, params)]
+        finally:
+            conn.close()
     except Exception:
         return []
-    if frame is None or (isinstance(frame, pd.DataFrame) and frame.empty):
-        return []
-    return frame.to_dict(orient="records")
+
+
+def _load_roster_records(db_path=None):
+    return _read_only_rows(
+        _default_db_path(db_path), "nfl_player_roster_map", "SELECT * FROM nfl_player_roster_map"
+    )
 
 
 def _normalize_roster_records(roster_map):
@@ -829,9 +751,6 @@ def _resolve_player_by_name(player_name, home_team=None, away_team=None, roster_
     return _resolved_from_roster(candidate) if candidate else None
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# ESPN prop item parsing (honest odds)
-# ──────────────────────────────────────────────────────────────────────────────
 def _classify_prop_type(type_id, type_name):
     """Return (canonical_prop_type, kind) where kind is main/milestone/None."""
     type_id = str(type_id) if type_id is not None else None
@@ -965,17 +884,6 @@ def _parse_espn_event_props(items, event_info=None, resolved_athletes=None,
         # O/U side ordering still benefits from the milestone cross-check
         # when milestone rows themselves are excluded.
         if kind == "milestone":
-            _ms_raw = _parse_float(current_target.get("value"))
-            if _ms_raw is None:
-                _ms_raw = _parse_float(str(current_target.get("displayValue") or "").rstrip("+"))
-            if _ms_raw is not None:
-                _ms_price = prices["yes"] or prices["over"] or prices["american"]
-                if _ms_price is not None:
-                    milestone_prices[(espn_id, prop_type, float(_ms_raw))] = _ms_price
-            if not include_alternates:
-                continue
-
-        if kind == "milestone":
             raw_value = _parse_float(current_target.get("value"))
             if raw_value is None:
                 raw_value = _parse_float(str(current_target.get("displayValue") or "").rstrip("+"))
@@ -984,6 +892,8 @@ def _parse_espn_event_props(items, event_info=None, resolved_athletes=None,
             milestone_price = prices["yes"] or prices["over"] or prices["american"]
             if milestone_price is not None:
                 milestone_prices[(espn_id, prop_type, float(raw_value))] = milestone_price
+            if not include_alternates:
+                continue
             line = float(raw_value) - 0.5
             display_line = _milestone_display(raw_value)
             # ESPN sends the main ladder anchor as open.target on every rung,
@@ -1002,7 +912,7 @@ def _parse_espn_event_props(items, event_info=None, resolved_athletes=None,
                 continue
             line = float(raw_value)
             display_raw = current_target.get("displayValue")
-            display_line = str(display_raw) if display_raw not in (None, "") else _format_line_value(line)
+            display_line = str(display_raw) if display_raw not in (None, "") else str(line)
             open_raw = _parse_float(open_target.get("value"))
             open_line = float(open_raw) if open_raw is not None else None
             key = (kind, espn_id, prop_type, line)
@@ -1038,11 +948,9 @@ def _parse_espn_event_props(items, event_info=None, resolved_athletes=None,
                 _fingerprint = json.dumps(item, sort_keys=True, default=str)
             except Exception:
                 _fingerprint = f"obj:{id(item)}"
-            _seen_key = (prices["american"], _fingerprint, id(item))
-            _seen_key_noid = (prices["american"], _fingerprint)
-            if _seen_key not in group["_american_seen"] and _seen_key_noid not in group["_american_seen"]:
+            _seen_key = (prices["american"], _fingerprint)
+            if _seen_key not in group["_american_seen"]:
                 group["_american_seen"].add(_seen_key)
-                group["_american_seen"].add(_seen_key_noid)
                 group["american_prices"].append(prices["american"])
         if prices["over"] is not None and group["direct_over"] is None:
             group["direct_over"] = prices["over"]
@@ -1116,7 +1024,7 @@ def _parse_espn_event_props(items, event_info=None, resolved_athletes=None,
                     milestone = milestone_prices.get((espn_id, prop_type, line + 0.5))
                 over_price, under_price = _order_over_under(first, second, milestone)
                 odds_estimated = False
-            elif len(group["american_prices"]) == 1:
+            else:
                 # A single unlabeled price cannot be assigned to a side
                 # safely (it may be the under, or half of a failed page),
                 # so treat the line as unpriced/estimated, never a real
@@ -1124,34 +1032,16 @@ def _parse_espn_event_props(items, event_info=None, resolved_athletes=None,
                 over_price = DEFAULT_MAIN_PROP_ODDS
                 under_price = DEFAULT_MAIN_PROP_ODDS
                 odds_estimated = True
-            else:
-                over_price = DEFAULT_MAIN_PROP_ODDS
-                under_price = DEFAULT_MAIN_PROP_ODDS
-                odds_estimated = True
-        elif kind == "milestone":
-            is_alternate = True
+        else:  # Milestone or Anytime TD
+            is_alternate = kind == "milestone"
             over_only = True
             over_price = (
                 group["yes_price"] or group["direct_over"]
                 or (group["american_prices"][0] if group["american_prices"] else None)
             )
             under_price = group["no_price"] or group["direct_under"]
-            if over_price is None and under_price is None:
-                odds_estimated = True  # never fabricate a milestone price
-            else:
-                odds_estimated = False
-        else:  # Anytime TD (binary)
-            is_alternate = False
-            over_only = True
-            over_price = (
-                group["yes_price"] or group["direct_over"]
-                or (group["american_prices"][0] if group["american_prices"] else None)
-            )
-            under_price = group["no_price"] or group["direct_under"]
-            if over_price is None and under_price is None:
-                odds_estimated = True  # never fabricate an Anytime TD price
-            else:
-                odds_estimated = False
+            # Never fabricate a milestone or Anytime TD price.
+            odds_estimated = over_price is None and under_price is None
 
         # ESPN NFL propBets are DraftKings (provider 100) only.
         provider = BOOKMAKER
@@ -1193,13 +1083,6 @@ def _parse_espn_event_props(items, event_info=None, resolved_athletes=None,
     return rows
 
 
-# Public alias (some callers/tests refer to the parser without the underscore).
-parse_espn_event_props = _parse_espn_event_props
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Pre-game filtering & saving
-# ──────────────────────────────────────────────────────────────────────────────
 def _status_blocks_snapshot(status):
     text = _clean_text(status)
     if text is None:
@@ -1231,7 +1114,7 @@ def _filter_pregame_props(props_df, now=None):
     for idx, row in props_df.iterrows():
         status_text = _clean_text(row.get("status")) if has_status else None
         commence_text = _clean_text(row.get("commence_time")) if has_commence else None
-        commence_dt = _parse_commence_dt(commence_text) if commence_text else None
+        commence_dt = _parse_utc(commence_text) if commence_text else None
         if status_text is None and commence_dt is None:
             continue
         if has_status and _status_blocks_snapshot(row.get("status")):
@@ -1264,9 +1147,6 @@ def _save_pregame_props(props_df, db_path=None, now=None):
     return save_prop_snapshots(records, db_path=db_path)
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# ESPN scoreboard event info + free props fetcher
-# ──────────────────────────────────────────────────────────────────────────────
 def _normalize_event_ids(event_ids):
     """Accept a single id or an iterable of ids; return deduped strings."""
     if event_ids is None:
@@ -1325,8 +1205,6 @@ def fetch_espn_nfl_props(season=None, week=None, season_type=None,
     When ``save_snapshots=True`` only strictly pre-game rows are saved;
     the exact saved count is recorded on ``df.attrs["rows_saved"]``.
     """
-    if now is None:
-        now = kwargs.get("now")
     # Canonical postseason weeks must be translated to ESPN numbering
     # before the scoreboard call, otherwise playoff slates are missed.
     _espn_week, _espn_type = _to_espn_week_and_season_type(season, week, season_type)
@@ -1403,10 +1281,7 @@ def fetch_espn_nfl_props(season=None, week=None, season_type=None,
             include_alternates=include_alternates,
         ))
 
-    df = (
-        pd.DataFrame(rows, columns=NFL_PROP_COLUMNS)
-        if rows else pd.DataFrame(columns=NFL_PROP_COLUMNS)
-    )
+    df = pd.DataFrame(rows, columns=NFL_PROP_COLUMNS)
     # Preserve the public column contract while passing provenance to capture.
     df.attrs["inferred_prices"] = tuple(bool(row.get("_inferred")) for row in rows)
     print(f"Found {len(df)} ESPN NFL player props ({BOOKMAKER}) across {len(infos)} games")
@@ -1418,9 +1293,6 @@ def fetch_espn_nfl_props(season=None, week=None, season_type=None,
     return df, SOURCE_LABEL
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# The Odds API multi-book feed
-# ──────────────────────────────────────────────────────────────────────────────
 def _is_valid_odds_api_key(key):
     return bool(key and str(key).strip() and str(key).strip().lower() not in _PLACEHOLDER_KEYS)
 
@@ -1492,32 +1364,14 @@ def _season_from_commence(commence_time):
 
 def _load_nfl_games_schedule(db_path=None):
     """Load ``nfl_games`` schedule rows strictly read-only (``?mode=ro``)."""
-    db_path = _default_db_path(db_path)
-    if not db_path or db_path == ":memory:":
-        return []
-    path = str(db_path)
-    if not os.path.exists(path):
-        return []
-    try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        try:
-            exists = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='nfl_games'"
-            ).fetchone()
-            if not exists:
-                return []
-            conn.row_factory = sqlite3.Row
-            return [dict(r) for r in conn.execute(
-                "SELECT game_id, season, week, home_team, away_team, gameday FROM nfl_games"
-            )]
-        finally:
-            conn.close()
-    except Exception:
-        return []
+    return _read_only_rows(
+        _default_db_path(db_path), "nfl_games",
+        "SELECT game_id, season, week, home_team, away_team, gameday FROM nfl_games",
+    )
 
 
 def _event_date(value):
-    parsed = _parse_commence_dt(value)
+    parsed = _parse_utc(_clean_text(value))
     return parsed.date() if parsed is not None else None
 
 
@@ -1668,8 +1522,6 @@ def _parse_odds_api_events(events, season=None, week=None, season_type=None,
                         entry["player_name"], home_team, away_team, roster_index,
                     ) or {}
                     team = normalize_nfl_team_abbrev(resolved.get("team"))
-                    if team not in (home_team, away_team):
-                        team = team if team else None
                     opponent = None
                     if team == home_team:
                         opponent = away_team
@@ -1681,7 +1533,7 @@ def _parse_odds_api_events(events, season=None, week=None, season_type=None,
                         over_only = entry["under"] is None
                     else:
                         line = float(point) if point is not None else None
-                        display_line = _format_line_value(point) if point is not None else None
+                        display_line = str(point) if point is not None else None
                         over_only = False
                     rows.append({
                         "game_id": game_id,
@@ -1730,10 +1582,6 @@ def fetch_odds_api_nfl_props(api_key=None, bookmakers=None, markets=None,
     Extra kwargs: ``season``, ``week``, ``season_type``, ``event_ids``,
     ``regions``, ``roster_map``.
     """
-    if now is None:
-        now = kwargs.get("now")
-    if not save_snapshots:
-        save_snapshots = bool(kwargs.get("save_snapshots"))
     season = kwargs.get("season")
     week = kwargs.get("week")
     season_type = kwargs.get("season_type")
@@ -1858,10 +1706,7 @@ def fetch_odds_api_nfl_props(api_key=None, bookmakers=None, markets=None,
                 db_path=db_path,
             ))
 
-    df = (
-        pd.DataFrame(rows, columns=NFL_PROP_COLUMNS)
-        if rows else pd.DataFrame(columns=NFL_PROP_COLUMNS)
-    )
+    df = pd.DataFrame(rows, columns=NFL_PROP_COLUMNS)
     df.attrs["rows_saved"] = 0
     if save_snapshots and not df.empty:
         df.attrs["rows_saved"] = int(_save_pregame_props(df, db_path=db_path, now=now))
@@ -2027,9 +1872,6 @@ def best_lines_by_player_prop(props_df):
     return pd.DataFrame(rows, columns=columns) if rows else pd.DataFrame(columns=columns)
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Unified entry point
-# ──────────────────────────────────────────────────────────────────────────────
 def _normalize_source(source):
     text = str(source or "auto").strip().lower()
     if "odds" in text:
@@ -2054,8 +1896,6 @@ def fetch_nfl_player_props(season=None, week=None, season_type=None, source="aut
     pre-game rows are saved into ``nfl_prop_snapshots`` and the exact
     saved count is recorded on ``df.attrs["rows_saved"]``.
     """
-    if now is None:
-        now = kwargs.get("now")
     api_key = kwargs.get("api_key")
     bookmakers = kwargs.get("bookmakers")
     markets = kwargs.get("markets")
@@ -2068,20 +1908,12 @@ def fetch_nfl_player_props(season=None, week=None, season_type=None, source="aut
         use_odds = _is_valid_odds_api_key(_resolve_odds_api_key(api_key)) and _odds_source_is_not_espn()
 
     if use_odds:
-        result = fetch_odds_api_nfl_props(
+        df, label = fetch_odds_api_nfl_props(
             api_key=api_key, bookmakers=bookmakers, markets=markets,
             include_alternates=include_alternates, db_path=db_path,
             season=season, week=week, season_type=season_type,
             event_ids=event_ids, now=now, save_snapshots=False,
         )
-        if isinstance(result, tuple):
-            df, label = result
-        else:
-            df, label = result, ODDS_API_SOURCE_LABEL
-        if df is None:
-            df = pd.DataFrame(columns=NFL_PROP_COLUMNS)
-        elif not isinstance(df, pd.DataFrame):
-            df = pd.DataFrame(list(df))
     else:
         df, label = fetch_espn_nfl_props(
             season=season, week=week, season_type=season_type,
@@ -2093,24 +1925,12 @@ def fetch_nfl_player_props(season=None, week=None, season_type=None, source="aut
             now=now,
         )
 
-    if df is None:
-        df = pd.DataFrame(columns=NFL_PROP_COLUMNS)
     df.attrs.setdefault("rows_saved", 0)
     if save_snapshots and not df.empty:
         df.attrs["rows_saved"] = int(_save_pregame_props(df, db_path=db_path, now=now))
-    elif save_snapshots:
-        df.attrs["rows_saved"] = 0
 
     return df, label
 
-
-# ──────────────────────────────────────────────────────────────────────────────
-# ESPN boxscore settlement parser
-# ──────────────────────────────────────────────────────────────────────────────
-_BOX_CATEGORIES = (
-    "passing", "rushing", "receiving", "defensive", "interceptions",
-    "kickReturns", "puntReturns", "fumbles", "kicking", "punting",
-)
 
 _BOX_KEY_MAP = {
     "passing": {
@@ -2374,10 +2194,7 @@ def _is_fumble_recovery_td(play):
     type_text = _play_type_text(play)
     if any(phrase in type_text for phrase in _NON_FUMBLE_TD_TYPE_TEXTS):
         return False
-    parts = []
-    type_info = play.get("type") or {}
-    if isinstance(type_info, dict):
-        parts += [_clean_text(type_info.get("text")), _clean_text(type_info.get("abbreviation"))]
+    parts = [type_text]
     scoring_type = play.get("scoringType") or {}
     if isinstance(scoring_type, dict):
         parts += [
@@ -2390,10 +2207,7 @@ def _is_fumble_recovery_td(play):
     if "fumble" not in combined:
         return False
     score_value = _parse_float(play.get("scoreValue"))
-    return (
-        "touchdown" in combined or "return" in combined or score_value == 6
-        or (isinstance(scoring_type, dict) and scoring_type.get("name") == "touchdown")
-    )
+    return "touchdown" in combined or "return" in combined or score_value == 6
 
 
 def _canonical_game_id_from_summary(summary):
@@ -2443,30 +2257,12 @@ def _db_snaps_total(row):
 
 def _load_player_snaps_for_game(db_path, game_id):
     """Read-only ``nfl_player_week_stats`` rows for one game (``?mode=ro``)."""
-    if not db_path or db_path == ":memory:" or not game_id:
+    if not game_id:
         return []
-    path = str(db_path)
-    if not os.path.exists(path):
-        return []
-    try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        try:
-            exists = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' "
-                "AND name='nfl_player_week_stats'"
-            ).fetchone()
-            if not exists:
-                return []
-            conn.row_factory = sqlite3.Row
-            return [
-                dict(r) for r in conn.execute(
-                    "SELECT * FROM nfl_player_week_stats WHERE game_id = ?", (str(game_id),)
-                )
-            ]
-        finally:
-            conn.close()
-    except Exception:
-        return []
+    return _read_only_rows(
+        db_path, "nfl_player_week_stats",
+        "SELECT * FROM nfl_player_week_stats WHERE game_id = ?", (str(game_id),),
+    )
 
 
 _DB_STAT_FIELD_MAP = {
@@ -2533,8 +2329,6 @@ def parse_espn_nfl_player_boxscore(summary, roster_map=None, db_path=None, game_
     """
     if summary is None:
         summary = {}
-    if game_id is None:
-        game_id = kwargs.get("game_id")
     if not game_id and isinstance(summary, dict):
         game_id = _canonical_game_id_from_summary(summary)
     if roster_map is None:
@@ -2675,15 +2469,6 @@ def parse_espn_nfl_player_boxscore(summary, roster_map=None, db_path=None, game_
         if stats is not None and _existing is None and id(stats) not in _before_injury_ids:
             # Injury-only stub: never appeared in the boxscore.
             stats["active_in_boxscore"] = False
-        if stats is not None and stats not in player_order:
-            player_order.append(stats)
-    # Any injury-stub created via get_or_create is already appended; ensure
-    # player_order contains every created stats dict exactly once.
-    seen_ids = {id(s) for s in player_order}
-    for stats in list(players.values()):
-        if id(stats) not in seen_ids:
-            player_order.append(stats)
-            seen_ids.add(id(stats))
 
     # Fumble-recovery TDs via scoringPlays (raw counts per player), split
     # into own-fumble (already in rushing/receiving TDs by ESPN) and
@@ -2717,8 +2502,6 @@ def parse_espn_nfl_player_boxscore(summary, roster_map=None, db_path=None, game_
                         if isinstance(play.get("team"), dict) else None,
                     )
             if scorer_stats is not None:
-                if scorer_stats not in player_order:
-                    player_order.append(scorer_stats)
                 fumble_counts[id(scorer_stats)] = fumble_counts.get(id(scorer_stats), 0) + 1
                 if _is_own_fumble_recovery_td(play):
                     fumble_own_counts[id(scorer_stats)] = fumble_own_counts.get(id(scorer_stats), 0) + 1
@@ -2893,8 +2676,6 @@ def parse_espn_nfl_player_boxscore(summary, roster_map=None, db_path=None, game_
         # must never overwrite an active entry under any key.
         if stats.get("espn_id"):
             _register_lookup(str(stats["espn_id"]), stats)
-        if stats.get("espn_player_id"):
-            _register_lookup(str(stats["espn_player_id"]), stats)
         if stats.get("gsis_id"):
             _register_lookup(str(stats["gsis_id"]), stats)
         if stats.get("norm_name"):
@@ -2988,11 +2769,6 @@ def _find_boxscore_stats(boxscore_lookup, player_id=None, espn_id=None, player_n
     return next(iter(found.values()), None)
 
 
-def _find_db_snap_row(db_path, game_id, player_id=None, espn_id=None, player_name=None):
-    rows = _load_player_snaps_for_game(db_path, game_id)
-    return _find_boxscore_stats(rows, player_id, espn_id, player_name)
-
-
 def extract_player_prop_actual(boxscore_lookup, prop_type, player_id=None,
                                espn_id=None, player_name=None, game_id=None,
                                db_path=None, **kwargs):
@@ -3015,10 +2791,6 @@ def extract_player_prop_actual(boxscore_lookup, prop_type, player_id=None,
         espn_id = kwargs.get("espn_player_id")
     if player_name is None:
         player_name = kwargs.get("name") or kwargs.get("display_name")
-    if game_id is None:
-        game_id = kwargs.get("game_id")
-    if db_path is None:
-        db_path = kwargs.get("db_path")
 
     stats = _find_boxscore_stats(boxscore_lookup, player_id, espn_id, player_name)
 
@@ -3044,7 +2816,8 @@ def extract_player_prop_actual(boxscore_lookup, prop_type, player_id=None,
                 )
             )
         if _needs_db:
-            _row = _find_db_snap_row(db_path, game_id, player_id, espn_id, player_name)
+            rows = _load_player_snaps_for_game(db_path, game_id)
+            _row = _find_boxscore_stats(rows, player_id, espn_id, player_name)
             if _row is _AMBIGUOUS_PLAYER:
                 return {"actual": None, "dnp": False, "stats": None}
             if _row is not None and _db_snaps_total(_row) > 0:
@@ -3063,25 +2836,13 @@ def extract_player_prop_actual(boxscore_lookup, prop_type, player_id=None,
                     if _row.get("position"):
                         stats["position"] = _row.get("position")
                     _apply_db_row_stats(stats, _row)
-                    # Compute anytime from DB-filled categories / DB anytime.
-                    _def_raw = int(stats.get("defensive_tds_raw") or 0)
-                    _int_tds = int(stats.get("interception_tds") or 0)
-                    stats["defensive_tds"] = max(_def_raw, _int_tds)
-                    _rai = (
-                        int(stats.get("kick_return_tds") or 0)
-                        + int(stats.get("punt_return_tds") or 0)
-                        + _int_tds
-                    )
+                    # DB-only rows have no return or defensive TD categories.
                     stats["anytime_tds"] = (
                         int(stats.get("rushing_tds") or 0)
                         + int(stats.get("receiving_tds") or 0)
-                        + _rai
-                        + max(0, _def_raw - _rai)
                     )
                     if stats.get("_db_anytime_tds") is not None:
-                        stats["anytime_tds"] = max(
-                            stats["anytime_tds"], int(stats["_db_anytime_tds"])
-                        )
+                        stats["anytime_tds"] = max(stats["anytime_tds"], stats["_db_anytime_tds"])
                 stats["played_snaps"] = True
                 stats["active_in_boxscore"] = True
                 stats["listed_out"] = False

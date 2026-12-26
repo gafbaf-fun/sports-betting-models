@@ -10,6 +10,8 @@ import os
 import tempfile
 import unittest
 
+from streamlit.testing.v1 import AppTest
+
 from dashboard import nfl_views
 from model import ai_analyst
 from model import daily_bet_tracker
@@ -22,7 +24,8 @@ _ORIGINAL_VIEWS = {
     for name in ("score_nfl_props_slate", "save_nfl_scored_props",
                  "assemble_nfl_prop_card", "log_nfl_prop_bet",
                  "_score_nfl_props_live_cached", "_assemble_nfl_prop_card_cached",
-                 "_get_scored_nfl_props_cached", "_get_scored_nfl_slate_cached")
+                 "_get_scored_nfl_props_cached", "_get_scored_nfl_slate_cached",
+                 "load_nfl_scored_slate", "score_nfl_slate")
 }
 _ORIGINAL_PATHS = (nfl_views.NFL_SCORED_PROPS_PATH, daily_bet_tracker.TRACKER_PATH)
 # AppTest scripts run in-process and stub model.ai_analyst attributes; snapshot
@@ -32,7 +35,6 @@ _ORIGINAL_AI = {
     for name in ("get_public_analyst_status", "get_analyst_status",
                  "generate_slate_briefing", "scout_matchup",
                  "ask_betting_analyst", "build_nfl_prop_context")
-    if hasattr(ai_analyst, name)
 }
 
 
@@ -42,20 +44,12 @@ def _restore_modules():
     for name, fn in _ORIGINAL_AI.items():
         setattr(ai_analyst, name, fn)
     nfl_views.NFL_SCORED_PROPS_PATH, daily_bet_tracker.TRACKER_PATH = _ORIGINAL_PATHS
-    for name in ("_assemble_nfl_prop_card_cached", "_score_nfl_props_live_cached"):
-        clear = getattr(getattr(nfl_views, name, None), "clear", None)
-        if callable(clear):
-            try:
-                clear()
-            except Exception:
-                pass
+    _clear_caches()
 
 
 def _clear_caches():
-    for name in ("_assemble_nfl_prop_card_cached", "_score_nfl_props_live_cached"):
-        clear = getattr(getattr(nfl_views, name, None), "clear", None)
-        if callable(clear):
-            clear()
+    nfl_views._assemble_nfl_prop_card_cached.clear()
+    nfl_views._score_nfl_props_live_cached.clear()
 
 
 def _estimated_row(**overrides):
@@ -110,28 +104,13 @@ def _fake_card(week=15, passed_over=None):
     }
 
 
-def _apptest():
-    try:
-        from streamlit.testing.v1 import AppTest
-        return AppTest
-    except Exception as exc:  # pragma: no cover
-        raise unittest.SkipTest(f"AppTest unavailable: {exc}")
-
-
 def _exceptions(at):
     return [str(e.value) for e in at.exception]
 
 
 def _all_text(at):
-    parts = []
-    for attr in ("markdown", "warning", "info", "error", "success", "caption"):
-        try:
-            elements = getattr(at, attr, []) or []
-        except Exception:
-            elements = []
-        for el in elements:
-            parts.append(getattr(el, "value", "") or "")
-    return "\n".join(parts)
+    elements = [*at.markdown, *at.warning, *at.info, *at.error, *at.success, *at.caption]
+    return "\n".join(el.value or "" for el in elements)
 
 
 def _entries(path):
@@ -226,7 +205,6 @@ class TestF1RefreshNonce(unittest.TestCase):
             self.assertEqual(len(calls), 2)
 
     def test_two_sessions_each_refresh_click_scores_once(self):
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             tracker = os.path.join(td, "bet_tracker.json")
             with open(tracker, "w", encoding="utf-8") as handle:
@@ -318,7 +296,6 @@ class TestF3NoRegistry(unittest.TestCase):
         _restore_modules()
 
     def test_registry_removed_and_assembler_always_gets_real_slate(self):
-        self.assertFalse(hasattr(nfl_views, "_PROP_SLATE_REGISTRY"))
         seen = []
 
         def _assemble(slate, **kwargs):
@@ -352,7 +329,6 @@ class TestF4aLogFormReset(unittest.TestCase):
         _restore_modules()
 
     def _run_form(self, td, log_return):
-        AppTest = _apptest()
         capture = os.path.join(td, "capture.json")
         row = _estimated_row()
         script = f"""
@@ -421,9 +397,6 @@ if isinstance(_target, dict) and _target:
 
 
 class TestF4bEvText(unittest.TestCase):
-    def tearDown(self):
-        _restore_modules()
-
     def test_ev_text_marks_estimated_like_pill(self):
         self.assertEqual(nfl_views._prop_ev_text(_estimated_row()), "est. +7.0%")
         self.assertEqual(nfl_views._prop_ev_text(_real_row()), "+7.0%")
@@ -472,7 +445,6 @@ class TestF4cAnalystStaleSlate(unittest.TestCase):
         ))
 
     def test_analyst_page_passes_no_context_for_stale_slate(self):
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             capture = os.path.join(td, "capture.json")
             slate_path = os.path.join(td, "nfl_scored_props.json")
@@ -527,9 +499,6 @@ nfl_views.render_nfl_ai_analyst_page(lambda c: "- src")
 
 
 class TestF4dTimestamp(unittest.TestCase):
-    def tearDown(self):
-        _restore_modules()
-
     def test_nan_none_and_garbage(self):
         self.assertEqual(nfl_views._format_prop_timestamp(None), "—")
         self.assertEqual(nfl_views._format_prop_timestamp(float("nan")), "—")
@@ -547,7 +516,6 @@ class TestF4ePassedOverEscaping(unittest.TestCase):
         _restore_modules()
 
     def test_selection_and_reason_escaped(self):
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             tracker = os.path.join(td, "bet_tracker.json")
             with open(tracker, "w", encoding="utf-8") as handle:

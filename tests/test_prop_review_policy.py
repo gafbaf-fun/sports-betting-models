@@ -1,10 +1,4 @@
-"""Regressions for the shared player-prop review policy.
-
-Covers the Sonnet review findings: predictor minutes first (below 20 / zero /
-return from absence hold), advisory-only missing minutes for old or mocked rows,
-missing fair prices and 20-point disagreement holds with float tolerance, and
-recomputation for both fresh and cached card candidates.
-"""
+"""Regressions for the shared player-prop review policy."""
 
 import unittest
 from datetime import datetime, timezone

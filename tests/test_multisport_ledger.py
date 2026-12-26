@@ -10,6 +10,9 @@ import unittest
 from datetime import datetime
 from unittest.mock import patch
 
+from dashboard import prefs
+from model import account, daily_bet_tracker, database, outcome_tracker
+
 
 class TestDatabaseMultiSport(unittest.TestCase):
     """Database migration + sport filtering for user_bets."""
@@ -24,12 +27,11 @@ class TestDatabaseMultiSport(unittest.TestCase):
     def _conn(self):
         # Use a fresh connection to the temp DB, bypassing get_connection's global path
         conn = sqlite3.connect(self.db_path)
+        database.create_tables(conn)
         return conn
 
     def test_legacy_db_without_sport_column_migrates_and_defaults_to_nba(self):
         """A legacy DB lacking 'sport' column should migrate cleanly and default to 'nba'."""
-        from model import database
-
         # Create a legacy-style DB without sport column
         conn = sqlite3.connect(self.db_path)
         conn.execute(
@@ -50,10 +52,8 @@ class TestDatabaseMultiSport(unittest.TestCase):
         )
         conn.commit()
 
-        # Run migration via create_tables
         database.create_tables(conn)
 
-        # Verify sport column exists and legacy row defaults to 'nba'
         cols = {r[1] for r in conn.execute("PRAGMA table_info(user_bets)").fetchall()}
         self.assertIn("sport", cols)
 
@@ -65,21 +65,16 @@ class TestDatabaseMultiSport(unittest.TestCase):
         # Either NULL or 'nba' is acceptable for legacy row; the important thing is it's treated as nba.
         self.assertIn(row[0], (None, "nba"))
 
-        # Verify it shows up in nba-filtered query
         df = database.get_user_bets(conn=conn, sport="nba")
         self.assertEqual(len(df), 1)
         self.assertEqual(df.iloc[0]["game_id"], "g1")
 
-        # Verify it shows up in "all" query
         df_all = database.get_user_bets(conn=conn, sport=None)
         self.assertEqual(len(df_all), 1)
         conn.close()
 
     def test_save_user_bet_defaults_sport_to_nba(self):
-        from model import database
-
         conn = self._conn()
-        database.create_tables(conn)
 
         database.save_user_bet({
             "bet_type": "moneyline",
@@ -97,10 +92,7 @@ class TestDatabaseMultiSport(unittest.TestCase):
         conn.close()
 
     def test_save_user_bet_stores_nfl_sport(self):
-        from model import database
-
         conn = self._conn()
-        database.create_tables(conn)
 
         database.save_user_bet({
             "bet_type": "total",
@@ -119,18 +111,13 @@ class TestDatabaseMultiSport(unittest.TestCase):
         conn.close()
 
     def test_get_user_bets_filters_by_sport(self):
-        from model import database
-
         conn = self._conn()
-        database.create_tables(conn)
 
-        # Insert NBA bet
         database.save_user_bet({
             "bet_type": "moneyline", "game_id": "nba1", "team_or_player": "Lakers",
             "prediction": "win", "stake": 10, "odds": -110, "model_prob": 0.6, "model_ev": 0.1,
             "sport": "nba",
         }, conn=conn)
-        # Insert NFL bet
         database.save_user_bet({
             "bet_type": "total", "game_id": "nfl1", "team_or_player": "Chiefs",
             "prediction": "over", "stake": 15, "odds": -105, "model_prob": 0.55, "model_ev": 0.05,
@@ -153,10 +140,7 @@ class TestDatabaseMultiSport(unittest.TestCase):
         conn.close()
 
     def test_get_user_performance_filters_by_sport(self):
-        from model import database
-
         conn = self._conn()
-        database.create_tables(conn)
 
         # NBA bet (resolved win)
         database.save_user_bet({
@@ -192,10 +176,7 @@ class TestDatabaseMultiSport(unittest.TestCase):
         conn.close()
 
     def test_get_user_bets_for_chart_filters_by_sport(self):
-        from model import database
-
         conn = self._conn()
-        database.create_tables(conn)
 
         for gid, sport, pnl in [("nba1", "nba", 10.0), ("nfl1", "nfl", -5.0)]:
             database.save_user_bet({
@@ -218,10 +199,7 @@ class TestDatabaseMultiSport(unittest.TestCase):
         conn.close()
 
     def test_sport_filters_strip_whitespace_and_coerce_non_strings(self):
-        from model import database
-
         conn = self._conn()
-        database.create_tables(conn)
         database.save_user_bet({
             "bet_type": "moneyline", "game_id": "blank", "team_or_player": "X",
             "prediction": "win", "stake": 10, "odds": -110, "model_prob": 0.6, "model_ev": 0.1,
@@ -299,8 +277,6 @@ class TestDailyBetTrackerMultiSport(unittest.TestCase):
         }
 
     def test_log_bet_defaults_sport_to_nba(self):
-        from model import daily_bet_tracker
-
         bet = self._make_bet("nba_1", sport="nba")
         del bet["sport"]  # simulate legacy caller not passing sport
         logged = daily_bet_tracker.log_bet(bet, sync_sqlite=False)
@@ -310,22 +286,17 @@ class TestDailyBetTrackerMultiSport(unittest.TestCase):
         self.assertEqual(ledger["bets"][0]["sport"], "nba")
 
     def test_log_bet_stores_nfl_and_syncs_sqlite(self):
-        from model import daily_bet_tracker
-        from model import database
-
         nba_bet = self._make_bet("nba_1", sport="nba", selection="Lakers ML")
         nfl_bet = self._make_bet("nfl_1", sport="nfl", bet_type="total", selection="KC Over 45.5")
 
         self.assertTrue(daily_bet_tracker.log_bet(nba_bet, sync_sqlite=True))
         self.assertTrue(daily_bet_tracker.log_bet(nfl_bet, sync_sqlite=True))
 
-        # Verify JSON ledger
         ledger = daily_bet_tracker.load_ledger()
         sports = {b["bet_id"]: b["sport"] for b in ledger["bets"]}
         self.assertEqual(sports["nba_1"], "nba")
         self.assertEqual(sports["nfl_1"], "nfl")
 
-        # Verify SQLite
         conn = database.get_connection()
         try:
             rows = conn.execute("SELECT game_id, sport, bet_type FROM user_bets ORDER BY id").fetchall()
@@ -336,8 +307,6 @@ class TestDailyBetTrackerMultiSport(unittest.TestCase):
         self.assertEqual(rows[1], ("nfl_1", "nfl", "total"))
 
     def test_summarize_bets_filters_by_sport(self):
-        from model import daily_bet_tracker
-
         bets = [
             self._make_bet("nba_w", sport="nba", status="WIN", profit_loss=9.09, stake=10),
             self._make_bet("nba_l", sport="nba", status="LOSS", profit_loss=-10.0, stake=10),
@@ -367,8 +336,6 @@ class TestDailyBetTrackerMultiSport(unittest.TestCase):
         self.assertEqual(all_explicit["total_bets"], 4)
 
     def test_ledger_performance_by_sport_and_sport_field(self):
-        from model import daily_bet_tracker
-
         bets = [
             self._make_bet("nba_w", sport="nba", status="WIN", profit_loss=9.09, stake=10, selection="Lakers ML"),
             self._make_bet("nfl_l", sport="nfl", bet_type="total", status="LOSS", profit_loss=-10.0, stake=10, selection="KC Over 45.5"),
@@ -396,16 +363,12 @@ class TestDailyBetTrackerMultiSport(unittest.TestCase):
         sports_in_settled = {r["Sport"] for r in perf["settled"]}
         self.assertEqual(sports_in_settled, {"NBA", "NFL"})
 
-        # Filtered performance
         perf_nba = daily_bet_tracker.ledger_performance(bets=bets, sport="nba")
         self.assertEqual(perf_nba["totals"]["total_bets"], 1)
         self.assertEqual(len(perf_nba["by_sport"]), 1)
         self.assertEqual(perf_nba["by_sport"][0]["Sport"], "NBA")
 
     def test_summarize_ledger_with_sport(self):
-        from model import daily_bet_tracker
-
-        # Log mixed bets
         daily_bet_tracker.log_bet(self._make_bet("nba1", sport="nba", status="PENDING"), sync_sqlite=False)
         daily_bet_tracker.log_bet(self._make_bet("nfl1", sport="nfl", status="PENDING"), sync_sqlite=False)
 
@@ -417,8 +380,6 @@ class TestDailyBetTrackerMultiSport(unittest.TestCase):
         self.assertEqual(nfl_sum["total_bets"], 1)
 
     def test_filter_bets_by_sport_strips_whitespace_and_coerces_non_strings(self):
-        from model import daily_bet_tracker
-
         bets = [
             {"bet_id": "nba", "sport": "nba"},
             {"bet_id": "nfl", "sport": " nfl "},
@@ -454,8 +415,6 @@ class TestAccountMultiSport(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_set_balance_includes_both_nba_and_nfl_pending_stakes(self):
-        from model import account
-
         ledger_bets = [
             {"bet_id": "nba_open", "status": "PENDING", "profit_loss": None, "stake": 10.0, "sport": "nba"},
             {"bet_id": "nfl_open", "status": "PENDING", "profit_loss": None, "stake": 15.0, "sport": "nfl"},
@@ -470,8 +429,6 @@ class TestAccountMultiSport(unittest.TestCase):
         self.assertEqual(data["applied_bet_ids"], ["nba_win"])
 
     def test_settling_nfl_bet_updates_shared_balance_idempotently(self):
-        from model import account
-
         # Start with balance set, no bets applied
         ledger_bets = [
             {"bet_id": "nba_open", "status": "PENDING", "profit_loss": None, "stake": 10.0, "sport": "nba"},
@@ -503,8 +460,6 @@ class TestAccountMultiSport(unittest.TestCase):
         self.assertAlmostEqual(account.get_balance(self.account_path), 138.18, places=2)
 
     def test_pending_stakes_counts_both_sports(self):
-        from model import account
-
         ledger = [
             {"bet_id": "nba1", "status": "PENDING", "stake": 10.0, "sport": "nba"},
             {"bet_id": "nfl1", "status": "PENDING", "stake": 25.0, "sport": "nfl"},
@@ -513,8 +468,6 @@ class TestAccountMultiSport(unittest.TestCase):
         self.assertEqual(account.pending_stakes(ledger), 35.0)
 
     def test_no_pending_sport_leaves_the_other_sport_open(self):
-        from model import account
-
         today = account._today_eastern()
         ledger_bets = [
             {"bet_id": "nba_today", "status": "PENDING", "stake": 10.0, "sport": "nba", "game_date": today},
@@ -545,8 +498,6 @@ class TestPrefsMultiSport(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_load_sport_prefs_defaults(self):
-        from dashboard import prefs
-
         nba = prefs.load_sport_prefs("nba", self.prefs_path)
         self.assertEqual(nba["bankroll"], 35)
         self.assertEqual(nba["n_picks"], 3)
@@ -557,24 +508,17 @@ class TestPrefsMultiSport(unittest.TestCase):
         self.assertTrue(nfl["skip_questionable_qb"])
 
     def test_nba_and_nfl_prefs_coexist_without_clobbering(self):
-        from dashboard import prefs
-
-        # Save NBA prefs
         prefs.save_sport_prefs("nba", {"bankroll": 100, "n_picks": 5}, self.prefs_path)
-        # Save NFL prefs
         prefs.save_sport_prefs("nfl", {
             "bankroll": 200, "n_picks": 4, "slate_scope": "today",
             "skip_questionable_qb": False, "min_ev_pct": 6,
         }, self.prefs_path)
 
-        # Reload both
         nba = prefs.load_sport_prefs("nba", self.prefs_path)
         nfl = prefs.load_sport_prefs("nfl", self.prefs_path)
 
-        # NBA should be preserved
         self.assertEqual(nba["bankroll"], 100)
         self.assertEqual(nba["n_picks"], 5)
-        # NFL should be preserved
         self.assertEqual(nfl["bankroll"], 200)
         self.assertEqual(nfl["n_picks"], 4)
         self.assertEqual(nfl["slate_scope"], "today")
@@ -589,11 +533,7 @@ class TestPrefsMultiSport(unittest.TestCase):
         self.assertEqual(data["nfl"]["bankroll"], 200)
 
     def test_save_nfl_then_save_nba_preserves_nfl(self):
-        from dashboard import prefs
-
-        # Save NFL first
         prefs.save_sport_prefs("nfl", {"bankroll": 300, "slate_scope": "week"}, self.prefs_path)
-        # Then save NBA
         prefs.save_sport_prefs("nba", {"bankroll": 75}, self.prefs_path)
 
         nfl = prefs.load_sport_prefs("nfl", self.prefs_path)
@@ -603,9 +543,6 @@ class TestPrefsMultiSport(unittest.TestCase):
         self.assertEqual(nba["bankroll"], 75)
 
     def test_save_prefs_preserves_nfl_subdict(self):
-        from dashboard import prefs
-
-        # Save NFL prefs first
         prefs.save_sport_prefs("nfl", {"bankroll": 150, "slate_scope": "today"}, self.prefs_path)
         # Now use legacy save_prefs (NBA-style) - should preserve nfl
         prefs.save_prefs({"bankroll": 80, "n_picks": 4}, self.prefs_path)
@@ -619,8 +556,6 @@ class TestPrefsMultiSport(unittest.TestCase):
         self.assertEqual(data["nfl"]["slate_scope"], "today")
 
     def test_nfl_prefs_validation(self):
-        from dashboard import prefs
-
         # slate_scope must be "week" or "today"
         nfl = prefs.normalize_nfl_prefs({"slate_scope": "month"})
         self.assertEqual(nfl["slate_scope"], "week")  # default
@@ -648,8 +583,6 @@ class TestPrefsMultiSport(unittest.TestCase):
 
     def test_load_prefs_ignores_nfl_subdict_for_backward_compat(self):
         """load_prefs() should still return only NBA keys (no 'nfl' key leaked)."""
-        from dashboard import prefs
-
         prefs.save_sport_prefs("nfl", {"bankroll": 200}, self.prefs_path)
         prefs.save_sport_prefs("nba", {"bankroll": 99}, self.prefs_path)
 
@@ -659,8 +592,6 @@ class TestPrefsMultiSport(unittest.TestCase):
         self.assertNotIn("nfl", nba)
 
     def test_save_sport_prefs_relative_filename_and_unknown_sport(self):
-        from dashboard import prefs
-
         with tempfile.TemporaryDirectory() as tmp:
             previous = os.getcwd()
             os.chdir(tmp)
@@ -681,8 +612,6 @@ class TestPrefsMultiSport(unittest.TestCase):
 
 class TestCrossSportSettlementGuard(unittest.TestCase):
     def test_nfl_user_bets_do_not_settle_against_nba_results(self):
-        from model import database, outcome_tracker
-
         with tempfile.TemporaryDirectory() as tmp:
             db_path = os.path.join(tmp, "settle.db")
             conn = sqlite3.connect(db_path)

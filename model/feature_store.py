@@ -15,7 +15,7 @@ import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import PROP_TO_STAT
-from model.database import get_connection
+from model.database import _db_session
 from model.utils import is_valid_minutes, normalize_player_name, parse_minutes, team_to_abbrev
 
 # League-wide defaults for early-season Bayesian shrinkage
@@ -81,31 +81,21 @@ def _pythagorean_win_pct(pf, pa, exp=13.91):
     return 1.0 / (1.0 + math.exp(-diff))
 
 
-def _solve_ridge_srs(games_history, ridge_lambda=8.0, as_of_dt=None, half_life_days=55.0):
+def _solve_ridge_srs(games_history, as_of_dt, ridge_lambda=8.0, half_life_days=55.0):
     """
     Solve point-in-time Ridge-regularized Simple Rating System (Net, Off, Def SRS)
-    strictly from completed prior games: list of (home, away, home_score, away_score)
-    or (home, away, home_score, away_score, gdt) with exponential time decay.
+    strictly from completed prior games: list of
+    (home, away, home_score, away_score, gdt) with exponential time decay.
     Returns: (net_srs_dict, off_srs_dict, def_srs_dict, hca_pts)
     """
     ln2 = math.log(2.0)
     weighted_games = []
-    for item in games_history:
-        if len(item) >= 5:
-            h, a, hs, as_, gdt = item[0], item[1], item[2], item[3], item[4]
-        else:
-            h, a, hs, as_ = item[0], item[1], item[2], item[3]
-            gdt = None
-
-        if as_of_dt is not None and gdt is not None:
-            raw_days = (as_of_dt - gdt).days
-            if raw_days > 365:
-                continue
-            days_ago = max(0.0, float(raw_days))
-            w = math.exp(-ln2 * days_ago / float(half_life_days)) if half_life_days > 0 else 1.0
-        else:
-            w = 1.0
-
+    for h, a, hs, as_, gdt in games_history:
+        raw_days = (as_of_dt - gdt).days
+        if raw_days > 365:
+            continue
+        days_ago = max(0.0, float(raw_days))
+        w = math.exp(-ln2 * days_ago / float(half_life_days))
         weighted_games.append((h, a, hs, as_, w))
 
     if len(weighted_games) < 15:
@@ -184,10 +174,6 @@ def _solve_ridge_srs(games_history, ridge_lambda=8.0, as_of_dt=None, half_life_d
     return net_srs, off_srs, def_srs, hca_pts
 
 
-# ============================================================
-# Clean Data Loaders (In-Memory Deduplication & DNP Filtering)
-# ============================================================
-
 def load_clean_game_results(conn=None, days=None, anchor_to_max_date=True, max_date=None):
     """
     Load deduplicated, chronologically sorted (ASC) game_results from SQLite.
@@ -195,19 +181,12 @@ def load_clean_game_results(conn=None, days=None, anchor_to_max_date=True, max_d
     - Anchors `days` lookback to MAX(game_date) in cache when anchor_to_max_date=True.
     - Optional `max_date` (exclusive or inclusive via caller) filters games strictly <= max_date.
     """
-    owns = conn is None
-    if owns:
-        conn = get_connection()
-    try:
-        df = pd.read_sql_query("SELECT * FROM game_results", conn)
-    finally:
-        if owns:
-            conn.close()
+    with _db_session(conn) as c:
+        df = pd.read_sql_query("SELECT * FROM game_results", c)
 
     if df.empty:
         return df
 
-    df = df.copy()
     df["game_date"] = df["game_date"].astype(str).str[:10]
     df["home_team"] = df["home_team"].map(team_to_abbrev)
     df["away_team"] = df["away_team"].map(team_to_abbrev)
@@ -246,31 +225,21 @@ def load_clean_player_box_scores(
     deduplicated on (game_date, player_name) and aligned to `games_df` via (game_date, team)
     for 100% opponent/home/score context alignment.
     """
-    owns = conn is None
-    if owns:
-        conn = get_connection()
-    try:
-        df = pd.read_sql_query("SELECT * FROM player_game_stats", conn)
+    with _db_session(conn) as c:
+        df = pd.read_sql_query("SELECT * FROM player_game_stats", c)
         if games_df is None:
-            games_df = load_clean_game_results(conn=conn)
-    finally:
-        if owns:
-            conn.close()
+            games_df = load_clean_game_results(conn=c)
 
     if df.empty:
         return df
 
-    df = df.copy()
     df["game_date"] = df["game_date"].astype(str).str[:10]
     df["team"] = df["team"].map(team_to_abbrev)
     df["min_num"] = df["min"].map(parse_minutes)
     df = df[df["min"].map(is_valid_minutes) & (df["min_num"] > 0.0)].copy()
 
     for col in ("pts", "reb", "ast", "fg3m", "blk", "stl", "tov"):
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
-        else:
-            df[col] = 0.0
+        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
 
     # Deduplicate (game_date, player_name) keeping highest minutes in case of mixed API sources
     df = df.sort_values(["game_date", "min_num"], ascending=[True, False])
@@ -308,19 +277,12 @@ def load_clean_player_box_scores(
         ctx = pd.concat([home_ctx, away_ctx], ignore_index=True).drop_duplicates(
             subset=["game_date", "team"], keep="first"
         )
-        drop_cols = [c for c in ("opponent_team", "is_home", "team_score", "opp_score") if c in df.columns]
-        if drop_cols:
-            df = df.drop(columns=drop_cols)
         df = df.merge(ctx, on=["game_date", "team"], how="left")
         df["game_margin"] = df["team_score"] - df["opp_score"]
 
     df = df.sort_values(["game_date", "team", "player_name"]).reset_index(drop=True)
     return df
 
-
-# ============================================================
-# Point-in-Time Team Engine (Date-Batch Causal Updates)
-# ============================================================
 
 def _aggregate_team_box_scores(box_scores_df):
     """
@@ -403,7 +365,7 @@ class PointInTimeTeamEngine:
             self.h2h_margins.clear()
             self._reverted_after_last_record = True
 
-    def refresh_date_level_ratings(self, as_of_dt=None):
+    def refresh_date_level_ratings(self, as_of_dt):
         """Recompute exponentially decayed Ridge SRS and league averages once per unique game date."""
         if as_of_dt is not None:
             self._maybe_apply_offseason_reversion(as_of_dt)
@@ -824,10 +786,6 @@ def build_team_training_dataset(
     )
 
 
-# ============================================================
-# Point-in-Time Player Prop Engine (Date-Batch Causal Updates)
-# ============================================================
-
 def _nba_season_year(dt):
     """Return NBA season start year (e.g. Oct 2026 - Jun 2027 -> 2026)."""
     return dt.year if dt.month >= 10 else dt.year - 1
@@ -1067,6 +1025,30 @@ def _build_player_feature_row(
     }
 
 
+def _player_history_entry(row, gdt, team_box_agg):
+    """One player-game history record, shared by training and live features."""
+    tb = team_box_agg.get((row["game_date"], row["team"]), {})
+    is_h = row.get("is_home")
+    return {
+        "game_date": row["game_date"],
+        "date_dt": gdt,
+        "team": row["team"],
+        "is_home": int(is_h) if not pd.isna(is_h) else 0,
+        "min_num": float(row["min_num"]),
+        "pts": float(row["pts"]),
+        "reb": float(row["reb"]),
+        "ast": float(row["ast"]),
+        "fg3m": float(row["fg3m"]),
+        "stl": float(row["stl"]),
+        "blk": float(row["blk"]),
+        "tov": float(row["tov"]),
+        "team_pts": float(tb.get("pts", 0.0)),
+        "team_reb": float(tb.get("reb", 0.0)),
+        "team_ast": float(tb.get("ast", 0.0)),
+        "team_fg3m": float(tb.get("fg3m", 0.0)),
+    }
+
+
 def build_player_training_datasets(
     games_df,
     box_scores_df,
@@ -1149,27 +1131,7 @@ def build_player_training_datasets(
 
             # Update player histories AFTER extracting all features for `gdate`
             for row in day_box:
-                team = row.get("team")
-                tb = team_box_agg.get((gdate, team), {})
-                is_h = row.get("is_home")
-                player_history[row["player_name"]].append({
-                    "game_date": gdate,
-                    "date_dt": gdt,
-                    "team": team,
-                    "is_home": int(is_h) if not pd.isna(is_h) else 0,
-                    "min_num": float(row["min_num"]),
-                    "pts": float(row["pts"]),
-                    "reb": float(row["reb"]),
-                    "ast": float(row["ast"]),
-                    "fg3m": float(row["fg3m"]),
-                    "stl": float(row["stl"]),
-                    "blk": float(row["blk"]),
-                    "tov": float(row["tov"]),
-                    "team_pts": float(tb.get("pts", 0.0)),
-                    "team_reb": float(tb.get("reb", 0.0)),
-                    "team_ast": float(tb.get("ast", 0.0)),
-                    "team_fg3m": float(tb.get("fg3m", 0.0)),
-                })
+                player_history[row["player_name"]].append(_player_history_entry(row, gdt, team_box_agg))
 
         # Update team engine AFTER all games on `gdate`
         day_games = games_by_date.get(gdate, [])
@@ -1189,10 +1151,6 @@ def build_player_training_datasets(
             out[pt] = (None, None, None, None)
     return out
 
-
-# ============================================================
-# Live Inference Context (Exact Parity with Training)
-# ============================================================
 
 class LiveFeatureContext:
     """
@@ -1224,30 +1182,10 @@ class LiveFeatureContext:
 
         if not box_df.empty:
             for row in box_df.to_dict("records"):
-                gdate = row["game_date"]
-                team = row["team"]
-                tb = team_box_agg.get((gdate, team), {})
-                is_h = row.get("is_home")
                 pname = row["player_name"]
-                self.player_history[pname].append({
-                    "game_date": gdate,
-                    "date_dt": pd.to_datetime(gdate),
-                    "team": team,
-                    "is_home": int(is_h) if not pd.isna(is_h) else 0,
-                    "min_num": float(row["min_num"]),
-                    "pts": float(row["pts"]),
-                    "reb": float(row["reb"]),
-                    "ast": float(row["ast"]),
-                    "fg3m": float(row["fg3m"]),
-                    "stl": float(row["stl"]),
-                    "blk": float(row["blk"]),
-                    "tov": float(row["tov"]),
-                    "team_pts": float(tb.get("pts", 0.0)),
-                    "team_reb": float(tb.get("reb", 0.0)),
-                    "team_ast": float(tb.get("ast", 0.0)),
-                    "team_fg3m": float(tb.get("fg3m", 0.0)),
-                })
-                self.player_latest_team[pname] = team
+                self.player_history[pname].append(
+                    _player_history_entry(row, pd.to_datetime(row["game_date"]), team_box_agg))
+                self.player_latest_team[pname] = row["team"]
 
             for pname in self.player_history:
                 norm = normalize_player_name(pname)
@@ -1264,10 +1202,6 @@ class LiveFeatureContext:
             if norm and (norm in k or k in norm):
                 return canonical
         return None
-
-    def get_player_team(self, player_name):
-        canonical = self.resolve_player_name(player_name)
-        return self.player_latest_team.get(canonical) if canonical else None
 
     def get_team_matchup_features(self, home_team, away_team, game_date=None):
         ht = team_to_abbrev(home_team)

@@ -40,7 +40,7 @@ import numpy as np
 import pandas as pd
 
 from model.nfl.prop_feature_store import NFL_PROP_FEATURES
-from model.nfl.prop_predictor import price_prop_line
+from model.nfl.prop_predictor import _valid_price, price_prop_line
 
 EXPERIMENT = "receptions_v1"
 HIGH_USAGE_TARGETS_EWMA8 = 6.0
@@ -132,20 +132,10 @@ _INSERT_SQL = (
 )
 
 
-# ---------------------------------------------------------------------------
-# Scalar helpers
-# ---------------------------------------------------------------------------
 def _finite(value):
     """Return a finite float or None (pandas/numpy scalars accepted)."""
-    if value is None:
-        return None
     if isinstance(value, (bool, np.bool_)):
         return None
-    if isinstance(value, str):
-        text = value.strip()
-        if not text or text.lower() in _MISSING_TEXT:
-            return None
-        value = text
     try:
         number = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -213,14 +203,6 @@ def _tri_flag(value):
     return None
 
 
-def _valid_american(value):
-    """A usable American price (finite, ``abs >= 100``) or None."""
-    price = _finite(value)
-    if price is None or abs(price) < 100.0:
-        return None
-    return float(price)
-
-
 def _first_text(record, *keys):
     """First non-missing text value for ``keys`` (NaN never short-circuits)."""
     for key in keys:
@@ -248,11 +230,8 @@ def _parse_utc(value):
                 parsed = pd.Timestamp(text).to_pydatetime()
             except (TypeError, ValueError):
                 return None
-    try:
-        if pd.isna(parsed):
-            return None
-    except (TypeError, ValueError):
-        pass
+    if pd.isna(parsed):
+        return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
@@ -341,9 +320,6 @@ def _scored_probability(record, key, base):
     return abs(scored - expected) <= PROBABILITY_TOLERANCE
 
 
-# ---------------------------------------------------------------------------
-# Row construction
-# ---------------------------------------------------------------------------
 def _pair_row(record, captured_dt, captured_text, source, model_version, model_hash):
     """Build one insert row dict, or a rejection reason."""
     prop_type = _text(record.get("prop_type"))
@@ -385,8 +361,8 @@ def _pair_row(record, captured_dt, captured_text, source, model_version, model_h
     if raw_r is not None and (r is None or r <= 0):
         return "invalid size"
 
-    over_price = _valid_american(record.get("over_price"))
-    under_price = _valid_american(record.get("under_price"))
+    over_price = _valid_price(record.get("over_price"))
+    under_price = _valid_price(record.get("under_price"))
     estimated = _tri_flag(record.get("odds_estimated"))
 
     base = price_prop_line(
@@ -402,8 +378,6 @@ def _pair_row(record, captured_dt, captured_text, source, model_version, model_h
     base_over = _finite(base.get("p_over"))
     base_under = _finite(base.get("p_under"))
     base_push = _finite(base.get("p_push"))
-    if base_over is None or base_under is None or base_push is None:
-        return "invalid baseline"
 
     targets = _finite(record.get("targets_ewma8"))
     high_usage = bool(targets is not None and targets >= HIGH_USAGE_TARGETS_EWMA8)
@@ -491,9 +465,6 @@ def _pair_row(record, captured_dt, captured_text, source, model_version, model_h
     }
 
 
-# ---------------------------------------------------------------------------
-# Persistence
-# ---------------------------------------------------------------------------
 def protect_history(conn, table):
     if table not in {"nfl_reception_pairs", "nfl_reception_manual"}:
         raise ValueError("Invalid history table")
@@ -532,14 +503,7 @@ def save_pairs(scored, *, db_path, captured_at, model_version, model_hash, sourc
     source_text = source_text.lower()
     captured_text = captured_dt.isoformat()
 
-    if scored is None:
-        records = []
-    elif isinstance(scored, pd.DataFrame):
-        records = scored.to_dict(orient="records") if not scored.empty else []
-    elif isinstance(scored, dict):
-        records = [dict(scored)]
-    else:
-        records = [dict(record) for record in scored if isinstance(record, dict)]
+    records = scored.to_dict(orient="records")
 
     rows = []
     rejected = Counter()
@@ -561,9 +525,7 @@ def save_pairs(scored, *, db_path, captured_at, model_version, model_hash, sourc
     path = str(db_path)
     if path != ":memory:":
         path = os.path.expanduser(path)
-        parent = os.path.dirname(os.path.abspath(path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     conn = sqlite3.connect(path, timeout=30)
     try:
         conn.execute("PRAGMA busy_timeout=30000")

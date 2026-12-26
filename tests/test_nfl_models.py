@@ -40,10 +40,6 @@ STD_TOTAL = 13.0
 THRESHOLD = 0.04
 
 
-def _week_keys(seasons, weeks):
-    return list(zip(np.asarray(seasons).tolist(), np.asarray(weeks).tolist()))
-
-
 class TestWeekSplits(unittest.TestCase):
     def test_same_week_never_spans_train_and_validation(self):
         # Interleaved on purpose: week identity, not row order, defines the fold.
@@ -51,7 +47,7 @@ class TestWeekSplits(unittest.TestCase):
         weeks = np.array([1, 1, 2, 2, 3, 3, 1, 1, 4, 4])
         splits = week_grouped_walk_forward_splits(seasons, weeks, n_splits=3, min_train_frac=0.30)
         self.assertGreaterEqual(len(splits), 1)
-        keys = _week_keys(seasons, weeks)
+        keys = list(zip(seasons.tolist(), weeks.tolist()))
         for train_idx, test_idx in splits:
             self.assertTrue(set(train_idx.tolist()).isdisjoint(set(test_idx.tolist())))
             train_keys = {keys[i] for i in train_idx}
@@ -64,7 +60,6 @@ class TestWeekSplits(unittest.TestCase):
 
 
 def _synthetic_frame(n_weeks=16, per_week=6, seed=7):
-    rows = []
     seasons = []
     weeks = []
     for season in (2020, 2021):
@@ -72,8 +67,7 @@ def _synthetic_frame(n_weeks=16, per_week=6, seed=7):
             for _ in range(per_week):
                 seasons.append(season)
                 weeks.append(week)
-                rows.append(1)
-    n = len(rows)
+    n = len(seasons)
     rng = np.random.default_rng(seed)
     latent = rng.normal(size=n) + np.where(np.arange(n) % 2 == 0, 0.85, -0.85)
     columns = list(dict.fromkeys(NFL_SPREAD_FEATURES + NFL_TOTAL_FEATURES + NFL_MARKET_RESIDUAL_FEATURES))
@@ -129,16 +123,7 @@ class TestSignalRoundTrip(unittest.TestCase):
 
             signal_b = NFLSignalBTrainer(model_dir=tmp, verbose=False)
             signal_b.fit(x_df, fitted, y_win, y_margin, y_total, meta)
-            odds = {
-                "spread_line": -3.5,
-                "total_line": 45.0,
-                "home_moneyline": -150.0,
-                "away_moneyline": 130.0,
-                "home_spread_odds": -110.0,
-                "away_spread_odds": -110.0,
-                "over_odds": -110.0,
-                "under_odds": -110.0,
-            }
+            odds = _odds(-3.5, total=45.0, home_ml=-150, away_ml=130)
             anchored = signal_b.predict_row(features, pred, odds)
             for key in ("pred_margin", "pred_total", "home_win_prob", "margin_std", "total_std"):
                 self.assertTrue(math.isfinite(anchored[key]), key)
@@ -186,6 +171,12 @@ def _odds(spread, total=44.0, home_ml=-110, away_ml=-110):
     }
 
 
+def _qb_flags(*active):
+    keys = [f"{side}_qb_{status}" for side in ("home", "away")
+            for status in ("out", "doubtful", "questionable", "ir")]
+    return {key: key in active for key in keys}
+
+
 def _spread_ev(margin, spread):
     probs = spread_cover_probs(margin, spread, STD_MARGIN, key_weights={})
     return push_aware_ev(probs["home_cover"], probs["away_cover"], -110)
@@ -197,9 +188,7 @@ class TestConsensusGate(unittest.TestCase):
         self.assertGreaterEqual(_spread_ev(margin, -2.5), THRESHOLD)
         self.assertLessEqual(abs(margin - 2.5), NFL_MAX_SPREAD_DIVERGENCE)
         signal = _signal(margin, 48.0, 0.60)
-        result = evaluate_consensus_gate(
-            signal, signal, _odds(-2.5, total=44.0), ev_thresholds={m: THRESHOLD for m in ("moneyline", "spread", "total")},
-        )
+        result = evaluate_consensus_gate(signal, signal, _odds(-2.5, total=44.0), ev_thresholds=_thresholds())
         for market in ("moneyline", "spread", "total"):
             self.assertTrue(result[market]["consensus_passed"], result[market]["block_reasons"])
             self.assertGreater(result[market]["stake_fraction"], 0.0)
@@ -211,22 +200,15 @@ class TestConsensusGate(unittest.TestCase):
         self.assertGreater(_spread_ev(6.0, -3.0), THRESHOLD)
         self.assertLess(_spread_ev(-6.0, -3.0), 0.0)
         self.assertLessEqual(abs(6.0 - 3.0), NFL_MAX_SPREAD_DIVERGENCE)
-        result = evaluate_consensus_gate(
-            signal_a, signal_b, _odds(-3.0, total=44.0),
-            ev_thresholds={m: THRESHOLD for m in ("moneyline", "spread", "total")},
-        )
+        result = evaluate_consensus_gate(signal_a, signal_b, _odds(-3.0, total=44.0), ev_thresholds=_thresholds())
         self.assertFalse(result["spread"]["consensus_passed"])
         self.assertIn("side_disagreement", result["spread"]["block_reasons"])
 
     def test_blocks_spread_divergence(self):
         margin = 1.0 + NFL_MAX_SPREAD_DIVERGENCE + 1.0
         signal = _signal(margin, 45.0, 0.60)
-        self.assertGreater(abs(margin - 1.0), NFL_MAX_SPREAD_DIVERGENCE)
         self.assertGreater(_spread_ev(margin, -1.0), THRESHOLD)
-        result = evaluate_consensus_gate(
-            signal, signal, _odds(-1.0, total=44.0),
-            ev_thresholds={m: THRESHOLD for m in ("moneyline", "spread", "total")},
-        )
+        result = evaluate_consensus_gate(signal, signal, _odds(-1.0, total=44.0), ev_thresholds=_thresholds())
         self.assertFalse(result["spread"]["consensus_passed"])
         self.assertIn("spread_divergence", result["spread"]["block_reasons"])
 
@@ -244,12 +226,9 @@ class TestConsensusGate(unittest.TestCase):
         self.assertIsNotNone(found, "expected a margin inside the hook buffer")
         margin, ev_bad, ev_good = found
         signal = _signal(margin, 44.0, 0.60)
-        thresholds = {m: THRESHOLD for m in ("moneyline", "spread", "total")}
+        thresholds = _thresholds()
         blocked = evaluate_consensus_gate(signal, signal, _odds(-3.5, total=44.0), ev_thresholds=thresholds)
         cleared = evaluate_consensus_gate(signal, signal, _odds(-2.5, total=44.0), ev_thresholds=thresholds)
-        self.assertGreaterEqual(ev_bad, THRESHOLD)
-        self.assertLess(ev_bad, THRESHOLD + penalty)
-        self.assertGreaterEqual(ev_good, THRESHOLD)
         self.assertFalse(blocked["spread"]["consensus_passed"])
         self.assertIn("hook_buffer", blocked["spread"]["block_reasons"])
         self.assertNotIn("spread_divergence", blocked["spread"]["block_reasons"])
@@ -257,19 +236,10 @@ class TestConsensusGate(unittest.TestCase):
 
     def test_questionable_quarterback_is_flagged(self):
         signal = _signal(5.15, 48.0, 0.60)
-        flags = {
-            "home_qb_out": False,
-            "home_qb_doubtful": False,
-            "home_qb_questionable": True,
-            "home_qb_ir": False,
-            "away_qb_out": False,
-            "away_qb_doubtful": False,
-            "away_qb_questionable": False,
-            "away_qb_ir": False,
-        }
+        flags = _qb_flags("home_qb_questionable")
         result = evaluate_consensus_gate(
             signal, signal, _odds(-2.5, total=44.0), qb_flags=flags,
-            ev_thresholds={m: THRESHOLD for m in ("moneyline", "spread", "total")},
+            ev_thresholds=_thresholds(),
         )
         self.assertTrue(result["spread"]["consensus_passed"])
         self.assertTrue(result["has_questionable_qb"])
@@ -317,7 +287,6 @@ class TestAnchoredPricingAndScope(unittest.TestCase):
     def test_total_divergence_does_not_block_spread_or_moneyline(self):
         gap = NFL_MAX_TOTAL_DIVERGENCE + 4.0
         signal = _signal(5.15, 44.0 + gap, 0.58)
-        self.assertGreater(abs(signal["pred_total"] - 44.0), NFL_MAX_TOTAL_DIVERGENCE)
         self.assertLessEqual(abs(signal["pred_margin"] - 2.5), NFL_MAX_SPREAD_DIVERGENCE)
         result = evaluate_consensus_gate(signal, signal, _odds(-2.5, total=44.0), ev_thresholds=_thresholds())
         self.assertIn("total_divergence", result["total"]["block_reasons"])
@@ -329,7 +298,6 @@ class TestAnchoredPricingAndScope(unittest.TestCase):
     def test_spread_divergence_does_not_block_total(self):
         margin = 3.0 + NFL_MAX_SPREAD_DIVERGENCE + 0.6
         signal = _signal(margin, 47.0, 0.60)
-        self.assertGreater(abs(margin - 3.0), NFL_MAX_SPREAD_DIVERGENCE)
         self.assertLessEqual(abs(47.0 - 44.0), NFL_MAX_TOTAL_DIVERGENCE)
         result = evaluate_consensus_gate(signal, signal, _odds(-3.0, total=44.0), ev_thresholds=_thresholds())
         self.assertIn("spread_divergence", result["spread"]["block_reasons"])
@@ -345,26 +313,14 @@ class TestQuarterbackGate(unittest.TestCase):
         )
 
     def test_every_qb_flag_warns_and_a_backup_on_ir_does_not_block(self):
-        flags = {
-            "home_qb_out": True,
-            "home_qb_doubtful": True,
-            "home_qb_questionable": True,
-            "home_qb_ir": True,
-            "away_qb_out": False,
-            "away_qb_doubtful": False,
-            "away_qb_questionable": False,
-            "away_qb_ir": False,
-        }
+        flags = _qb_flags("home_qb_out", "home_qb_doubtful", "home_qb_questionable", "home_qb_ir")
         result = self._passing(qb_flags=flags)
         for label in ("qb_out", "doubtful_qb", "qb_ir", "questionable_qb"):
             self.assertIn(label, result["warnings"])
         self.assertTrue(result["spread"]["consensus_passed"], result["spread"]["block_reasons"])
         self.assertNotIn("qb_starter_unconfirmed", result["spread"]["block_reasons"])
 
-        backup_ir = dict(flags)
-        for key in list(backup_ir):
-            backup_ir[key] = key == "home_qb_ir"
-        result = self._passing(qb_flags=backup_ir)
+        result = self._passing(qb_flags=_qb_flags("home_qb_ir"))
         self.assertIn("qb_ir", result["warnings"])
         self.assertNotIn("assumed_starter_qb_injured", result["warnings"])
         self.assertTrue(result["spread"]["consensus_passed"], result["spread"]["block_reasons"])
@@ -493,7 +449,6 @@ class TestSignalBOwnDistribution(unittest.TestCase):
             signal_b = NFLSignalBTrainer(model_dir=tmp, verbose=False)
             signal_b.fit(x_df, fitted, y_win, y_margin, y_total, meta)
             self.assertGreater(signal_b.spread_std, 12.5)
-            self.assertGreaterEqual(signal_b.spread_std, STD_FLOOR)
             self.assertAlmostEqual(
                 signal_b.spread_std, max(float(signal_b.margin_dist["residual_std"]), STD_FLOOR), places=6,
             )
@@ -508,12 +463,7 @@ class TestSignalBOwnDistribution(unittest.TestCase):
             base = signal_a.predict_row(features)
             base["margin_std"] = 3.0
             base["margin_key_weights"] = {0: 1.0}
-            odds = {
-                "spread_line": -3.5, "total_line": 45.0,
-                "home_moneyline": -150.0, "away_moneyline": 130.0,
-                "home_spread_odds": -110.0, "away_spread_odds": -110.0,
-                "over_odds": -110.0, "under_odds": -110.0,
-            }
+            odds = _odds(-3.5, total=45.0, home_ml=-150, away_ml=130)
             anchored = signal_b.predict_row(features, base, odds)
             self.assertAlmostEqual(anchored["margin_std"], signal_b.spread_std, places=6)
             self.assertEqual(anchored["margin_key_weights"], dict(signal_b.margin_key_weights))

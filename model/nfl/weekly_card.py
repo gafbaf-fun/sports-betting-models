@@ -38,7 +38,6 @@ import config
 from model.daily_card import (
     _coerce_now,
     _fmt_money,
-    _fmt_odds,
     _jsonable,
     _net_range,
     _parse_utc,
@@ -52,6 +51,7 @@ from model.daily_card import (
     has_tipped_off,
 )
 from model.espn_sync import _EASTERN
+from model.utils import format_odds
 from model.nfl.backtest import moneyline_outcome, spread_outcome, total_outcome
 from model.nfl.config import normalize_nfl_team_abbrev
 from model.nfl.espn_odds import (
@@ -65,6 +65,8 @@ from model.nfl.espn_odds import (
 )
 from model.nfl.espn_props import fetch_espn_nfl_player_boxscores
 from model.nfl.predictor import (
+    MARKET_SIDES,
+    _finite,
     decide_consensus,
     get_nfl_predictor,
     price_signal,
@@ -80,11 +82,6 @@ DEFAULT_NFL_MIN_EV = 0.04
 DEFAULT_NFL_N_PICKS = 3
 NFL_MARKETS = ("spread", "total", "moneyline")
 
-_MARKET_SIDES = {
-    "spread": ("home", "away"),
-    "total": ("over", "under"),
-    "moneyline": ("home", "away"),
-}
 _WARNING_LABELS = {
     "questionable_qb": "Questionable QB",
     "doubtful_qb": "Doubtful QB",
@@ -111,14 +108,6 @@ _PLAYOFF_2020 = {18: 1, 19: 2, 20: 3, 21: 5}
 def _num(value):
     """True when ``value`` is a finite real number (bools excluded)."""
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-
-
-def _finite(value):
-    try:
-        out = float(value)
-    except (TypeError, ValueError):
-        return None
-    return out if math.isfinite(out) else None
 
 
 def _clean(value):
@@ -339,7 +328,7 @@ def _emit_candidates(game, consensus, go_live):
         gate = (consensus or {}).get(market) or {}
         chosen = gate.get("side")
         market_reasons = list(gate.get("block_reasons") or [])
-        for side in _MARKET_SIDES[market]:
+        for side in MARKET_SIDES[market]:
             if side not in qa or side not in qb:
                 continue
             try:
@@ -502,9 +491,7 @@ def score_nfl_slate(
         if meta["status"] == "live":
             continue
         odds_dict = _odds_dict_from_rows(rows)
-        weather = (weather_by_event or {}).get(meta["espn_event_id"]) if meta.get("espn_event_id") else None
-        if weather is None:
-            weather = {}
+        weather = (weather_by_event or {}).get(meta.get("espn_event_id")) or {}
         # Retractable roofs (DAL, ARI, ATL, HOU, IND) can be closed while the
         # feed still carries the outdoor observation. Score those as domes.
         is_indoor = bool(meta.get("indoor") or (weather or {}).get("indoor"))
@@ -802,20 +789,11 @@ def assemble_nfl_card(
     if games:
         considered = []
         for game in games:
-            probe = {
-                "nfl_game_id": game.get("game_id"),
-                "game_id": game.get("game_id"),
-                "commence_time": game.get("commence_time"),
-                "game_date": game.get("game_date"),
-            }
-            if not _in_scope(probe, live_ids, slate_scope, now):
-                continue
-            if not game.get("signal_a"):
+            if not _in_scope(game, live_ids, slate_scope, now):
                 continue
             if not (game.get("quotes_a") or game.get("quotes_b") or game.get("odds")):
                 continue
             considered.extend(_dynamic_candidates(game, min_ev, go_live))
-        considered = [c for c in considered if _in_scope(c, live_ids, slate_scope, now)]
     else:
         considered = [
             c for c in (scored.get("candidates") or [])
@@ -839,16 +817,7 @@ def assemble_nfl_card(
 
     leans = [c for c in considered if _num(c.get("ev_b"))]
     leans.sort(key=lambda c: c["ev_b"], reverse=True)
-    top_leans = []
-    for candidate in leans[:5]:
-        top_leans.append({
-            **candidate,
-            "is_lean": True,
-            "ev_a": candidate.get("ev_a"),
-            "ev_b": candidate.get("ev_b"),
-            "consensus_passed": bool(candidate.get("consensus_passed")),
-            "block_reasons": list(candidate.get("block_reasons") or []),
-        })
+    top_leans = [{**candidate, "is_lean": True} for candidate in leans[:5]]
 
     card = {
         "sport": "nfl",
@@ -899,46 +868,6 @@ def assemble_nfl_card(
     }
     card["sizing"] = card["sizing_diversified"] if diversify else card["sizing_overall"]
     return _jsonable(card)
-
-
-def build_nfl_weekly_card(
-    bankroll=DEFAULT_NFL_BANKROLL,
-    parlay_stake=DEFAULT_NFL_PARLAY_STAKE,
-    n_picks=DEFAULT_NFL_N_PICKS,
-    min_ev=DEFAULT_NFL_MIN_EV,
-    diversify=True,
-    sizing_method="growth",
-    account_balance=None,
-    whole_dollars=True,
-    slate_scope="week",
-    skip_questionable_qb=True,
-    require_consensus=True,
-    season=None,
-    week=None,
-    season_type=None,
-    odds_df=None,
-    injuries_by_team=None,
-    weather_by_event=None,
-    save_snapshots=True,
-    db_path=None,
-    model_dir=None,
-    now=None,
-    predict_game_fn=None,
-):
-    """Score the week and assemble the card. Tests inject odds and a predict function."""
-    scored = score_nfl_slate(
-        season=season, week=week, season_type=season_type, odds_df=odds_df,
-        injuries_by_team=injuries_by_team, weather_by_event=weather_by_event,
-        save_snapshots=save_snapshots, db_path=db_path, model_dir=model_dir,
-        now=now, predict_game_fn=predict_game_fn,
-    )
-    return assemble_nfl_card(
-        scored, bankroll=bankroll, parlay_stake=parlay_stake, n_picks=n_picks,
-        min_ev=min_ev, diversify=diversify, sizing_method=sizing_method,
-        account_balance=account_balance, whole_dollars=whole_dollars,
-        slate_scope=slate_scope, skip_questionable_qb=skip_questionable_qb,
-        require_consensus=require_consensus, now=now,
-    )
 
 
 def build_nfl_ledger_entries(picks, sizing, platform="DraftKings Predictions", placed_at=None):
@@ -1124,16 +1053,8 @@ def _token(value):
 
 
 def _team_from_selection(selection):
-    """Team abbrev from the first token, or the first token that is a team."""
-    text = str(selection or "").strip()
-    if not text:
-        return None
-    parts = text.split()
-    if parts:
-        canon = normalize_nfl_team_abbrev(parts[0])
-        if canon:
-            return canon
-    for token in re.findall(r"[A-Za-z0-9]+", text):
+    """Team abbrev from the first token that is a team."""
+    for token in re.findall(r"[A-Za-z0-9]+", str(selection or "")):
         canon = normalize_nfl_team_abbrev(token)
         if canon:
             return canon
@@ -1588,9 +1509,7 @@ def settle_nfl_pending_bets(scores_df=None, conn=None, ledger_path=None, account
                         mirror_errors += 1
                         _failed_mirrors.add(bet["bet_id"])
                     continue
-                rowcount = getattr(cur, "rowcount", 0)
-                if isinstance(rowcount, int) and not isinstance(rowcount, bool) and rowcount > 0:
-                    mirrors_repaired += rowcount
+                mirrors_repaired += cur.rowcount
         pending = sum(1 for b in final_bets if _is_nfl_pending(b))
         total_pending = sum(
             1 for b in final_bets if isinstance(b, dict) and b.get("status") == "PENDING"
@@ -1749,7 +1668,7 @@ def render_nfl_card_markdown(card):
             info = " [INFO-ONLY]" if pick.get("market_verdict") == "INFORMATIONAL-ONLY" else ""
             lines.append(
                 f"| {index} | **{pick.get('selection')}**{info} | {pick.get('matchup')} | "
-                f"{_fmt_odds(pick.get('odds'))} | {_pct(pick.get('model_prob'))} | "
+                f"{format_odds(pick.get('odds'))} | {_pct(pick.get('model_prob'))} | "
                 f"{_pct(pick.get('market_prob'))} | {_pct(pick.get('ev')) if _num(pick.get('ev')) else '—'} | "
                 f"{(badge or ('⚠️ ' + flag if flag else '✅'))} |"
             )
@@ -1788,13 +1707,13 @@ def render_nfl_card_markdown(card):
         lines += ["", "| Pick | Odds | Stake | Pays |", "|---|---|---|---|"]
         for leg in sizing.get("legs") or []:
             lines.append(
-                f"| {leg.get('selection')} | {_fmt_odds(leg.get('odds'))} ({float(leg.get('decimal_odds') or 0):.2f}x) | "
+                f"| {leg.get('selection')} | {format_odds(leg.get('odds'))} ({float(leg.get('decimal_odds') or 0):.2f}x) | "
                 f"${float(leg.get('stake') or 0):.2f} | ${float(leg.get('payout') or 0):.2f} |"
             )
         parlay = sizing.get("parlay") or {}
         if parlay.get("stake"):
             lines.append(
-                f"| Parlay ({len(sizing.get('legs') or [])} legs) | {_fmt_odds(parlay.get('american_odds'))} "
+                f"| Parlay ({len(sizing.get('legs') or [])} legs) | {format_odds(parlay.get('american_odds'))} "
                 f"({float(parlay.get('decimal_odds') or 0):.2f}x) | ${float(parlay['stake']):.2f} | "
                 f"${float(parlay.get('payout') or 0):.2f} |"
             )

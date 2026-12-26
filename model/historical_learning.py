@@ -12,14 +12,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import DEFAULT_BOOKMAKER, EV_TRACKING_THRESHOLD, ODDS_API_BASE_URL, ODDS_API_KEY
 from model.database import get_connection, resolve_bet, save_bet_outcome, save_game_result
 from model.espn_sync import _eastern_game_date
-from model.ev_calculator import calculate_ev  # noqa: F401
+from model.ev_calculator import calculate_ev
 from model.nba_data import fetch_team_stats
 from model.predictor import predict_game, predict_spread
-from model.utils import american_to_decimal, calculate_bet_profit, team_to_abbrev  # noqa: F401
-
-
-def decimal_to_implied_prob(decimal_odds):
-    return 1 / decimal_odds if decimal_odds and decimal_odds > 0 else 0
+from model.utils import calculate_bet_profit, team_to_abbrev
 
 
 def fetch_historical_odds(date_str):

@@ -42,21 +42,21 @@ def _play(**overrides):
     return base
 
 
-def _count(db_path, table):
-    conn = sqlite3.connect(db_path)
-    try:
-        return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-    finally:
-        conn.close()
-
-
-def _game(db_path, game_id):
+def _query(db_path, sql, params=()):
     conn = sqlite3.connect(db_path)
     try:
         conn.row_factory = sqlite3.Row
-        return conn.execute("SELECT * FROM nfl_games WHERE game_id = ?", (game_id,)).fetchone()
+        return conn.execute(sql, params).fetchall()
     finally:
         conn.close()
+
+
+def _count(db_path, table):
+    return _query(db_path, f"SELECT COUNT(*) FROM {table}")[0][0]
+
+
+def _game(db_path, game_id):
+    return _query(db_path, "SELECT * FROM nfl_games WHERE game_id = ?", (game_id,))[0]
 
 
 class TestIngestGames(unittest.TestCase):
@@ -272,7 +272,7 @@ class TestAggregatePbp(unittest.TestCase):
         self.assertEqual(int(b["fumbles_lost"]), int(a["fumbles_recovered"]))
         self.assertEqual(int(a["off_turnovers"]), int(b["def_turnovers"]))
         self.assertEqual(int(b["off_turnovers"]), int(a["def_turnovers"]))
-        return a, b
+        return {a["team"]: a, b["team"]: b}
 
     def test_self_recovered_first_fumble_uses_second_recovery(self):
         # f1 == rec1, no second fumbler, recovery slot names the opponent.
@@ -284,8 +284,7 @@ class TestAggregatePbp(unittest.TestCase):
             fumbled_2_team=None, fumble_recovery_2_team="WAS",
         )
         team_df, _qb = aggregate_pbp_stats(pd.DataFrame([play]))
-        nyg, was = self._assert_turnover_symmetry(team_df, "2020_09_NYG_WAS")
-        by_team = {nyg["team"]: nyg, was["team"]: was}
+        by_team = self._assert_turnover_symmetry(team_df, "2020_09_NYG_WAS")
         self.assertEqual(int(by_team["NYG"]["fumbles_lost"]), 1)
         self.assertEqual(int(by_team["WAS"]["fumbles_recovered"]), 1)
         self.assertEqual(int(by_team["WAS"]["fumbles_lost"]), 0)
@@ -300,8 +299,7 @@ class TestAggregatePbp(unittest.TestCase):
             fumbled_2_team="CAR", fumble_recovery_2_team="CAR",
         )
         team_df, _qb = aggregate_pbp_stats(pd.DataFrame([play]))
-        a, b = self._assert_turnover_symmetry(team_df, "2025_17_SEA_CAR")
-        by_team = {a["team"]: a, b["team"]: b}
+        by_team = self._assert_turnover_symmetry(team_df, "2025_17_SEA_CAR")
         self.assertEqual(int(by_team["SEA"]["fumbles_lost"]), 1)
         self.assertEqual(int(by_team["CAR"]["fumbles_recovered"]), 1)
         self.assertEqual(int(by_team["CAR"]["fumbles_lost"]), 0)
@@ -316,16 +314,11 @@ class TestAggregatePbp(unittest.TestCase):
             fumbled_2_team="ATL", fumble_recovery_2_team="LAC",
         )
         team_df, _qb = aggregate_pbp_stats(pd.DataFrame([play]))
-        a, b = self._assert_turnover_symmetry(team_df, "2022_09_LAC_ATL")
-        by_team = {a["team"]: a, b["team"]: b}
+        by_team = self._assert_turnover_symmetry(team_df, "2022_09_LAC_ATL")
         self.assertEqual(int(by_team["LAC"]["fumbles_lost"]), 1)
         self.assertEqual(int(by_team["ATL"]["fumbles_lost"]), 1)
         self.assertEqual(int(by_team["LAC"]["fumbles_recovered"]), 1)
         self.assertEqual(int(by_team["ATL"]["fumbles_recovered"]), 1)
-        self.assertEqual(
-            int(by_team["LAC"]["fumbles_lost"]) + int(by_team["ATL"]["fumbles_lost"]),
-            2,
-        )
 
     def test_two_point_no_play_and_trick_rushes_are_excluded(self):
         rows = [
@@ -440,14 +433,10 @@ class TestInjuries(unittest.TestCase):
             self.assertEqual(ingest_injuries([2024, 2026], cache_dir=cache, db_path=db_path), 2)
             self.assertEqual(_count(db_path, "nfl_injuries"), 2)
 
-            conn = sqlite3.connect(db_path)
-            try:
-                rows = conn.execute(
-                    "SELECT season, week, team, player_id, player_name, primary_injury, date_modified, report_status "
-                    "FROM nfl_injuries ORDER BY season"
-                ).fetchall()
-            finally:
-                conn.close()
+            rows = _query(
+                db_path,
+                "SELECT season, week, team, player_id, player_name, primary_injury, date_modified, report_status "
+                "FROM nfl_injuries ORDER BY season")
             self.assertEqual(rows[0][0], 2024)
             self.assertEqual(rows[0][2], "WAS")
             self.assertEqual(rows[0][3], "00-111")
@@ -486,13 +475,7 @@ class TestInjuries(unittest.TestCase):
                 },
             ]).to_parquet(os.path.join(cache, "injuries_2025.parquet"), index=False)
             self.assertEqual(ingest_injuries([2025], cache_dir=cache, db_path=db_path), 3)
-            conn = sqlite3.connect(db_path)
-            try:
-                rows = dict(conn.execute(
-                    "SELECT player_name, primary_injury FROM nfl_injuries"
-                ).fetchall())
-            finally:
-                conn.close()
+            rows = dict(_query(db_path, "SELECT player_name, primary_injury FROM nfl_injuries"))
             self.assertEqual(rows["Report Only"], "Ankle")
             self.assertEqual(rows["Practice Only"], "Concussion")
             self.assertEqual(rows["Blank Report"], "Hamstring")

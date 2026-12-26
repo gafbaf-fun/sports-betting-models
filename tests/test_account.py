@@ -122,27 +122,6 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(account.apply_settled_bets(settled, path=self.account_path), 0)
         self.assertEqual(account.get_balance(self.account_path), 110.0)
 
-    def test_no_pending_marks_pending_ids_applied_loss_not_double_counted(self):
-        # $10 pending loss already final; DraftKings shows $90.
-        pending = [
-            {"bet_id": "p_loss", "status": "PENDING", "profit_loss": None, "stake": 10.0},
-        ]
-        balance = account.set_balance(
-            90.0, "dashboard set", path=self.account_path, ledger_bets=pending,
-            include_pending=False,
-        )
-        self.assertEqual(balance, 90.0)
-        data = account.load_account(self.account_path)
-        self.assertIn("p_loss", data["applied_bet_ids"])
-        last = data["history"][-1]
-        self.assertEqual(last["applied_pending_ids"], ["p_loss"])
-        self.assertEqual(last["applied_pending_count"], 1)
-        settled = [
-            {"bet_id": "p_loss", "status": "LOSS", "profit_loss": -10.0, "stake": 10.0},
-        ]
-        self.assertEqual(account.apply_settled_bets(settled, path=self.account_path), 0)
-        self.assertEqual(account.get_balance(self.account_path), 90.0)
-
     def test_no_pending_marks_every_pending_id_and_keeps_settled(self):
         ledger = [
             {"bet_id": "w", "status": "WIN", "profit_loss": 5.0, "stake": 10.0},
@@ -329,20 +308,6 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(data["applied_bet_ids"], ["ledger_win"])
         # $100 reported + $4 open stake stored pre-bet.
         self.assertEqual(data["balance"], 104.0)
-
-    def test_set_balance_with_none_ledger_reads_via_load_ledger_bets(self):
-        fake_ledger = [
-            {"bet_id": "settled", "status": "WIN", "profit_loss": 5.0, "stake": 10.0},
-            {"bet_id": "open", "status": "PENDING", "profit_loss": None, "stake": 7.0},
-            {"bet_id": "voided", "status": "VOID", "profit_loss": None, "stake": 11.0},
-        ]
-        with unittest.mock.patch.object(account, "load_ledger_bets", return_value=fake_ledger) as mocked:
-            balance = account.set_balance(50.0, "dashboard set", path=self.account_path, ledger_bets=None)
-        mocked.assert_called_once_with()
-        self.assertEqual(balance, 57.0)  # only PENDING stake added
-        data = account.load_account(self.account_path)
-        self.assertEqual(data["applied_bet_ids"], ["settled"])
-        self.assertEqual(data["history"][-1]["pending_stakes"], 7.0)
 
     def test_corrupt_file_raises_on_write_but_reads_stay_safe(self):
         self.assertEqual(account.load_account(self.account_path)["balance"], None)

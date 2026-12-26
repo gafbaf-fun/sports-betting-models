@@ -29,14 +29,16 @@ import re
 import sys
 import tempfile
 
+import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import DEFAULT_BOOKMAKER, PROP_TO_STAT
+from model.daily_bet_tracker import american_to_decimal
 from model.espn_sync import _EASTERN, normalize_team_abbrev
 from model.ev_calculator import calculate_ev
 from model.prop_review import minutes_review, review_prop
-from model.utils import american_to_implied_prob, blend_game_probs, normalize_player_name, parse_minutes
+from model.utils import american_to_implied_prob, blend_game_probs, format_odds, normalize_player_name, parse_minutes
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 CARD_PATH = os.path.join(DATA_DIR, "daily_card.json")
@@ -47,13 +49,6 @@ DEFAULT_PARLAY_STAKE = 0.0
 DEFAULT_MIN_EV = 0.05
 PROP_TYPES = ("Points", "Rebounds", "Assists", "3-Pointers")
 SETTLED = ("WIN", "LOSS", "PUSH")
-
-
-# ===== Odds helpers =====
-
-def american_to_decimal(odds):
-    odds = float(odds)
-    return 1.0 + (odds / 100.0 if odds > 0 else 100.0 / abs(odds))
 
 
 def decimal_to_american(dec):
@@ -98,12 +93,7 @@ def has_tipped_off(commence_time, now=None):
     dt = _parse_utc(commence_time)
     if dt is None:
         return False
-    if isinstance(now, str):
-        now = _parse_utc(now)
-    now = now or datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
-    return dt <= now
+    return dt <= _coerce_now(now)
 
 
 def _coerce_now(now):
@@ -123,30 +113,18 @@ def _jsonable(value):
         return None if (math.isnan(value) or math.isinf(value)) else value
     if isinstance(value, datetime):
         return value.isoformat()
-    try:
-        import numpy as np
-
-        if isinstance(value, np.generic):
-            return _jsonable(value.item())
-        if isinstance(value, np.ndarray):
-            return [_jsonable(v) for v in value.tolist()]
-    except ImportError:  # pragma: no cover - numpy is a dependency
-        pass
+    if isinstance(value, np.generic):
+        return _jsonable(value.item())
+    if isinstance(value, np.ndarray):
+        return [_jsonable(v) for v in value.tolist()]
     if isinstance(value, dict):
         return {str(k): _jsonable(v) for k, v in value.items()}
     if isinstance(value, (list, tuple, set)):
         return [_jsonable(v) for v in value]
-    try:
-        import pandas as pd
-
-        if value is pd.NA or value is pd.NaT:
-            return None
-    except Exception:  # pragma: no cover - defensive
-        pass
+    if value is pd.NA or value is pd.NaT:
+        return None
     return value
 
-
-# ===== Sizing =====
 
 def _round_stakes(budget, decs):
     """Stakes inverse to decimal odds, in cents, summing exactly to `budget`."""
@@ -336,8 +314,6 @@ def _whole_repair(stakes, decs, lower, parlay_stake, bankroll, k, min_profit):
         if _verify_goal(stakes, decs, parlay_stake, bankroll, k, min_profit):
             return stakes
         worst, _net = _worst_goal_combo(stakes, decs, parlay_stake, bankroll, k)
-        if worst is None:
-            return None
         add_leg = max(worst, key=lambda i: decs[i])
         if k == n:
             donors = [i for i in range(n) if i != add_leg and stakes[i] - lower[i] >= 1]
@@ -402,11 +378,7 @@ def _repair_rounded(stakes, decs, lower, parlay_stake, bankroll, k, min_profit):
 def _solve_growth(decs, budget, lower, account_balance, k, min_profit,
                   parlay_stake, equal_stakes, blended, bankroll):
     """Maximize expected log growth subject to the budget, floor and goal-K constraints."""
-    try:
-        import numpy as np
-        from scipy.optimize import minimize
-    except ImportError:  # pragma: no cover - scipy is a dependency
-        return None
+    from scipy.optimize import minimize
 
     n = len(decs)
     d = np.asarray(decs, dtype=float)
@@ -615,9 +587,7 @@ def compute_stakes(
                                    else "no profitable winner-count goal is feasible")
 
     if method_used == "equal" and goal_k is None:
-        stakes = list(equal_stakes)
         goal_ladder = []
-        goal_k = None
         for k in ladder:
             goal_ladder.append(k)
             if _verify_goal(stakes, decs, parlay_stake_eff, effective_bankroll, k, min_profit):
@@ -726,15 +696,6 @@ def compute_stakes(
     return result
 
 
-def compute_equal_payout_sizing(picks, bankroll=DEFAULT_BANKROLL, parlay_stake=DEFAULT_PARLAY_STAKE,
-                                whole_dollars=False):
-    """Backwards-compatible wrapper around `compute_stakes(method="equal")`."""
-    return compute_stakes(picks, bankroll=bankroll, parlay_stake=parlay_stake, method="equal",
-                          whole_dollars=whole_dollars)
-
-
-# ===== Injuries =====
-
 def _status(entry):
     return str((entry or {}).get("status") or "").strip()
 
@@ -796,8 +757,6 @@ def _injury_context(candidate, injuries_by_team, inj_index):
     candidate["injury_flag"] = "; ".join(flags) if flags else None
     return candidate
 
-
-# ===== Candidate scoring =====
 
 def _matchup(row):
     return f"{row['away_team']} @ {row['home_team']}"
@@ -896,30 +855,16 @@ def _prop_candidates(props_df, player_stats, team_stats, predict_prop_fn, predic
         }
         over_price, under_price = prop.get("over_price"), prop.get("under_price")
 
-        # Minutes: the predictor's projection wins; the prop row / season average
-        # is only a fallback when the model has no projection.
+        # Minutes: the predictor's projection wins; the season average is only a
+        # fallback when the model has no projection.
         fallback_minutes = None
-        for key in ("minutes_proj", "projected_minutes", "minutes"):
-            value = prop.get(key)
-            if value is not None and not pd.isna(value):
-                fallback_minutes = value
-                break
-        if fallback_minutes is None and player_stats is not None and not getattr(player_stats, "empty", True):
-            try:
-                pname = normalize_player_name(prop["player_name"])
-                rows = (player_stats[player_stats["player_name"].map(normalize_player_name) == pname]
-                        if "player_name" in player_stats.columns else None)
-                if rows is not None and not rows.empty:
-                    for col in ("min", "minutes", "avg_minutes", "minutes_avg"):
-                        if col in rows.columns and pd.notna(rows.iloc[0].get(col)):
-                            fallback_minutes = rows.iloc[0].get(col)
-                            break
-            except Exception:
-                fallback_minutes = None
-        if fallback_minutes is not None:
-            # Stat rows often store clock strings ("32:15"); normalize to decimal
-            # minutes so the shared review can compare against the floor.
-            fallback_minutes = parse_minutes(fallback_minutes)
+        if player_stats is not None and not player_stats.empty:
+            pname = normalize_player_name(prop["player_name"])
+            rows = player_stats[player_stats["player_name"].map(normalize_player_name) == pname]
+            if not rows.empty and pd.notna(rows.iloc[0]["min"]):
+                # Stat rows often store clock strings ("32:15"); normalize to decimal
+                # minutes so the shared review can compare against the floor.
+                fallback_minutes = parse_minutes(rows.iloc[0]["min"])
         projection_known = "predicted_minutes" in pred
         minutes = minutes_review(
             predicted_minutes=pred.get("predicted_minutes"),
@@ -992,9 +937,9 @@ def select_top_picks(candidates, n=3, diversify=False, max_props=None, max_teams
     prop_count = 0
     team_count = 0
 
-    def _ok(c):
+    def _ok(c, one_per_game):
         key = _entity_key(c)
-        if key in entities or (diversify and c["game_id"] in games):
+        if key in entities or (one_per_game and c["game_id"] in games):
             return False
         is_prop = c.get("bet_type") == "player_prop"
         if is_prop and max_props is not None and prop_count >= int(max_props):
@@ -1003,36 +948,20 @@ def select_top_picks(candidates, n=3, diversify=False, max_props=None, max_teams
             return False
         return True
 
-    for c in ranked:
-        if len(picks) >= n:
-            break
-        if not _ok(c):
-            continue
-        picks.append(c)
-        entities.add(_entity_key(c))
-        games.add(c["game_id"])
-        if c.get("bet_type") == "player_prop":
-            prop_count += 1
-        else:
-            team_count += 1
-    if diversify and len(picks) < n:
+    for one_per_game in ((True, False) if diversify else (False,)):
         for c in ranked:
             if len(picks) >= n:
                 break
-            key = _entity_key(c)
-            if key in entities or any(c is p for p in picks):
-                continue
-            is_prop = c.get("bet_type") == "player_prop"
-            if is_prop and max_props is not None and prop_count >= int(max_props):
-                continue
-            if (not is_prop) and max_teams is not None and team_count >= int(max_teams):
+            if not _ok(c, one_per_game):
                 continue
             picks.append(c)
-            entities.add(key)
-            if is_prop:
+            entities.add(_entity_key(c))
+            games.add(c["game_id"])
+            if c.get("bet_type") == "player_prop":
                 prop_count += 1
             else:
                 team_count += 1
+    if diversify:
         picks.sort(key=lambda c: c["ev"], reverse=True)
     return picks
 
@@ -1456,8 +1385,6 @@ def load_scored_slate(path=SCORED_SLATE_PATH, max_age_minutes=30, include_threes
     return scored
 
 
-# ===== Ledger logging =====
-
 def build_ledger_entries(picks, sizing, platform="DraftKings Predictions", placed_at=None):
     """N singles + one N-leg parlay in the `bet_tracker.json` format."""
     placed_at = placed_at or datetime.now().isoformat(timespec="seconds")
@@ -1506,8 +1433,6 @@ def log_card_bets(picks, sizing, sync_sqlite=True):
             added.append(entry["bet_id"])
     return added
 
-
-# ===== Settlement =====
 
 _PROP_RE = re.compile(r"^(?P<player>.+?)\s+(?P<side>Over|Under)\s+(?P<line>[\d.]+)\s+(?P<prop>.+)$", re.I)
 _PROP_ALIASES = {"threes": "3-Pointers", "3pm": "3-Pointers", "3-pointers made": "3-Pointers"}
@@ -1824,12 +1749,6 @@ def settle_pending_bets(conn=None, ledger_path=None, verbose=True, account_path=
     return summary
 
 
-# ===== Report =====
-
-def _fmt_odds(o):
-    return "N/A" if o is None else (f"+{int(o)}" if int(o) > 0 else str(int(o)))
-
-
 def _time_et(ts):
     dt = _parse_utc(ts)
     return dt.astimezone(_EASTERN).strftime("%-I:%M %p ET") if dt else str(ts)
@@ -1897,7 +1816,7 @@ def render_card_markdown(card):
                   "|---|---|---|---|---|---|---|---|"]
         for i, p in enumerate(picks, 1):
             lines.append(
-                f"| {i} | **{p['selection']}** | {p['matchup']} | {_fmt_odds(p['odds'])} | "
+                f"| {i} | **{p['selection']}** | {p['matchup']} | {format_odds(p['odds'])} | "
                 f"{p['model_prob']:.1%} | {p['market_prob']:.1%} | {p['ev']:+.1%} | "
                 f"{('⚠️ ' + p['injury_flag']) if p.get('injury_flag') else '✅'}"
                 f"{(' · ' + p['injury_note']) if p.get('injury_note') else ''} |"
@@ -1908,7 +1827,7 @@ def render_card_markdown(card):
     if other and [p["id"] for p in other] != [p["id"] for p in picks]:
         label = "Diversified" if card["selected_mode"] == "overall" else "Overall"
         lines.append(f"\n_{label} alternative:_ " + " · ".join(
-            f"{p['selection']} ({_fmt_odds(p['odds'])}, EV {p['ev']:+.1%})" for p in other))
+            f"{p['selection']} ({format_odds(p['odds'])}, EV {p['ev']:+.1%})" for p in other))
 
     sz = card.get("sizing")
     if sz and not sz.get("error"):
@@ -1970,11 +1889,11 @@ def render_card_markdown(card):
             f1 = f"{leg['min_decimal_odds']:.2f}x" if leg.get("min_decimal_odds") else "—"
             f2 = leg.get("min_decimal_odds_goal")
             f2 = "any" if f2 == 1.01 else (f"{f2:.2f}x" if f2 else "—")
-            lines.append(f"| {leg['selection']} | {_fmt_odds(leg['odds'])} ({leg['decimal_odds']:.2f}x) | "
+            lines.append(f"| {leg['selection']} | {format_odds(leg['odds'])} ({leg['decimal_odds']:.2f}x) | "
                          f"${leg['stake']:.2f} | ${leg['payout']:.2f} | {f1} | {f2} |")
         par = sz["parlay"]
         if par.get("stake"):
-            lines.append(f"| Parlay ({len(sz['legs'])} legs) | {_fmt_odds(par['american_odds'])} "
+            lines.append(f"| Parlay ({len(sz['legs'])} legs) | {format_odds(par['american_odds'])} "
                          f"({par['decimal_odds']:.2f}x) | ${par['stake']:.2f} | ${par['payout']:.2f} | — | — |")
 
         lines += ["", "**Outcome summary (net P&L)**"]

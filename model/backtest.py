@@ -56,7 +56,6 @@ class TeamBetBacktester:
 
     def __init__(self):
         self.calibration_data = []
-        self.betting_results = []
 
     def run_backtest(self, games_df, box_scores_df=None, n_splits=5):
         print("=" * 68 + "\nWALK-FORWARD BACKTEST: TEAM WINNER & MARGIN MODELS\n" + "=" * 68)
@@ -70,7 +69,7 @@ class TeamBetBacktester:
         splits = date_grouped_walk_forward_splits(dates, n_splits=n_splits, min_train_frac=0.25)
         print(f"Dataset: {len(X)} matchups ({dates.min()} -> {dates.max()}) | {len(splits)} walk-forward folds")
 
-        all_probs, all_preds, all_actuals = [], [], []
+        all_probs, all_actuals = [], []
         all_margins_pred, all_margins_act = [], []
         fold_results = []
 
@@ -118,7 +117,6 @@ class TeamBetBacktester:
             )
 
             all_probs.extend(fp.tolist())
-            all_preds.extend(fpred.tolist())
             all_actuals.extend(fy.tolist())
             all_margins_pred.extend(fm.tolist())
             all_margins_act.extend(fym.tolist())
@@ -197,7 +195,6 @@ class TeamBetBacktester:
         print(f"{'Strategy':<16} {'Bets':>6} {'Wins':>6} {'Win%':>8} {'Profit':>10} {'ROI':>8}")
         for r in results:
             print(f"{r['strategy']:<16} {r['bets']:>6} {r['wins']:>6} {r['win_rate']:>7.1%} ${r['profit']:>9.2f} {r['roi']:>7.1f}%")
-        self.betting_results = results
         return results
 
 
@@ -477,10 +474,6 @@ class HistoricalBetReplay:
         return summary
 
 
-def load_cached_games():
-    return load_clean_game_results()
-
-
 def sync_games_to_db():
     try:
         games_df = fetch_games(season=NBA_CURRENT_SEASON_YEAR)
@@ -496,15 +489,6 @@ def sync_games_to_db():
     except Exception as e:
         print(f"Sync error: {e}")
         return False
-
-
-def run_full_backtest(use_cache=True):
-    games_df = load_clean_game_results()
-    box_df = load_clean_player_box_scores(games_df=games_df)
-    if games_df.empty:
-        print("No cached game data available for backtesting.")
-        return None
-    return TeamBetBacktester().run_backtest(games_df, box_df, n_splits=5)
 
 
 def optimize_model_params(use_cache=True):

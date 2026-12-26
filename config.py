@@ -24,16 +24,11 @@ ODDS_API_NBA_ENDPOINT = f"{ODDS_API_BASE_URL}/sports/basketball_nba/odds/"
 # Database
 DATABASE_PATH = os.path.join(os.path.dirname(__file__), "data", "betting_model.db")
 
-# Model Settings
-ROLLING_WINDOW = 5
-MIN_GAMES_FOR_PREDICTION = 10
-
 # EV Thresholds
 EV_THRESHOLD = 0.0
 MONEYLINE_EV_THRESHOLD = 0.03
 MONEYLINE_MAX_DIVERGENCE = 1.5
 EV_TRACKING_THRESHOLD = 0.10
-PLAYER_PROP_EV_THRESHOLD = 0.50
 
 # Tiered dashboard EV thresholds based on historical profitability
 EV_THRESHOLDS = {
@@ -78,12 +73,10 @@ OPENAI_COMPAT_API_KEY = os.getenv("OPENAI_COMPAT_API_KEY", "")
 OPENAI_COMPAT_MODEL = os.getenv("OPENAI_COMPAT_MODEL", "deepseek/deepseek-chat-v3-0324:free")
 
 # Player prop markets
-PLAYER_PROP_MAIN_MARKETS = "player_points,player_rebounds,player_assists,player_threes"
 PLAYER_PROP_ALTERNATE_MARKETS = (
     "player_points_alternate,player_rebounds_alternate,"
     "player_assists_alternate,player_threes_alternate"
 )
-PLAYER_PROP_MARKETS = PLAYER_PROP_MAIN_MARKETS
 
 # Prop type mappings (API market key -> display name)
 PROP_TYPE_MAP = {
@@ -166,9 +159,7 @@ TEAM_NAME_TO_ABBREV = {
 }
 
 
-# ---------------------------------------------------------------------------
-# NFL settings (additive; NBA behavior above is unchanged)
-# ---------------------------------------------------------------------------
+# NFL settings
 NFL_DATABASE_PATH = os.path.join(os.path.dirname(__file__), "data", "nfl_model.db")
 NFL_CACHE_DIR = os.path.join(os.path.dirname(__file__), "data", "nfl_cache")
 NFL_MODEL_DIR = os.path.join(os.path.dirname(__file__), "data", "models", "nfl")

@@ -91,8 +91,8 @@ def _game(season, week, home, away, home_score, away_score, **kwargs):
     return base
 
 
-def _team_stat(game, team, is_home, off_epa, **kwargs):
-    row = {
+def _team_stat(game, team, is_home, off_epa):
+    return {
         "game_id": game["game_id"],
         "season": game["season"],
         "week": game["week"],
@@ -101,29 +101,28 @@ def _team_stat(game, team, is_home, off_epa, **kwargs):
         "is_home": 1 if is_home else 0,
         "plays": 65,
         "off_epa_per_play": off_epa,
-        "def_epa_per_play": kwargs.get("def_epa", 0.0),
-        "off_pass_epa": kwargs.get("off_pass", off_epa),
-        "def_pass_epa": kwargs.get("def_pass", 0.0),
-        "off_rush_epa": kwargs.get("off_rush", off_epa * 0.5),
+        "def_epa_per_play": 0.0,
+        "off_pass_epa": off_epa,
+        "def_pass_epa": 0.0,
+        "off_rush_epa": off_epa * 0.5,
         "def_rush_epa": 0.0,
-        "early_down_off_epa": kwargs.get("early_off", off_epa),
-        "early_down_def_epa": kwargs.get("early_def", 0.0),
-        "off_success_rate": kwargs.get("success", 0.47),
+        "early_down_off_epa": off_epa,
+        "early_down_def_epa": 0.0,
+        "off_success_rate": 0.47,
         "def_success_rate": 0.45,
         "off_explosive_rate": 0.10,
         "def_explosive_rate": 0.09,
         "off_rz_td_rate": 0.55,
         "def_rz_td_rate": 0.50,
-        "st_epa": kwargs.get("st_epa", 0.2),
+        "st_epa": 0.2,
         "off_turnovers": 1,
         "def_turnovers": 1,
         "fumbles_lost": 1,
         "fumbles_recovered": 1,
-        "pass_rate": kwargs.get("pass_rate", 0.58),
+        "pass_rate": 0.58,
         "points_scored": game["home_score"] if is_home else game["away_score"],
         "points_allowed": game["away_score"] if is_home else game["home_score"],
     }
-    return row
 
 
 def _qb_stat(game, team, player_id, pass_epa, dropbacks=40):
@@ -181,13 +180,8 @@ class SyntheticStoreTests(unittest.TestCase):
                     extra = {
                         "home_rest": 14,
                         "away_rest": 4,
-                        "gametime": "13:00",
-                        "roof": "outdoors",
                         "temp": 20,
                         "wind": 18,
-                        "location": "Home",
-                        "home_qb_id": "QB_NYJ",
-                        "away_qb_id": "QB_SF",
                     }
                 game = _game(2022, week, home, away, hs, as_, **extra)
                 games.append(game)
@@ -410,30 +404,9 @@ class RealDBSmokeTests(unittest.TestCase):
         X, y_win, y_margin, y_total, meta = build_nfl_training_dataset(path)
         elapsed = time.perf_counter() - started
 
-        print(
-            f"\nNFL feature store: rows={len(X)} cols={X.shape[1]} "
-            f"seasons={int(meta['season'].min())}-{int(meta['season'].max())} "
-            f"build_s={elapsed:.2f}"
-        )
-        summary_cols = [
-            "qb_adj_elo_diff", "net_epa_srs_diff", "net_pts_srs_diff",
-            "expected_total_srs", "turnover_luck_diff", "pythag_luck_diff",
-            "wind_mph", "non_qb_injury_diff",
-        ]
-        print(X[summary_cols].describe().T[["mean", "std", "min", "max"]].to_string())
         elo_corr = float(np.corrcoef(X["qb_adj_elo_diff"], meta["result"])[0, 1])
         srs_corr = float(np.corrcoef(X["net_epa_srs_diff"], meta["result"])[0, 1])
         pts_corr = float(np.corrcoef(X["net_pts_srs_diff"], meta["result"])[0, 1])
-        print(
-            f"corr(result, qb_adj_elo_diff)={elo_corr:.3f} "
-            f"corr(result, net_epa_srs_diff)={srs_corr:.3f} "
-            f"corr(result, net_pts_srs_diff)={pts_corr:.3f}"
-        )
-        print(
-            f"elo home mean={meta['home_elo'].mean():.1f} std={meta['home_elo'].std():.1f} "
-            f"away mean={meta['away_elo'].mean():.1f} "
-            f"ties={int(meta['is_tie'].sum())}"
-        )
 
         self.assertLess(elapsed, 15.0)
         self.assertGreaterEqual(len(X), 1850)

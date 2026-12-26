@@ -18,7 +18,7 @@ from model.daily_card import (
     assemble_card,
     build_daily_card,
     build_ledger_entries,
-    compute_equal_payout_sizing,
+    compute_stakes,
     load_scored_slate,
     save_scored_slate,
     score_slate,
@@ -33,8 +33,6 @@ TIP_LIVE = "2026-12-08T21:00:00Z"  # already tipped
 TIP_LATER = "2026-12-09T01:00:00Z"  # 8:00 PM ET — TIP_A has tipped by then
 
 
-# ===== Sizing =====
-
 class EqualPayoutSizingTests(unittest.TestCase):
     PICKS = [
         {"selection": "MEM ML", "odds": 312, "model_prob": 0.321},
@@ -44,7 +42,7 @@ class EqualPayoutSizingTests(unittest.TestCase):
 
     def test_budget_sums_exactly_to_bankroll(self):
         for bankroll, kicker in ((35.0, 1.0), (50.0, 2.5), (33.33, 0.97)):
-            sz = compute_equal_payout_sizing(self.PICKS, bankroll=bankroll, parlay_stake=kicker)
+            sz = compute_stakes(self.PICKS, bankroll=bankroll, parlay_stake=kicker, method="equal")
             total = round(sum(leg["stake"] for leg in sz["legs"]) + sz["parlay_stake"], 2)
             self.assertEqual(total, round(bankroll, 2))
             self.assertEqual(sz["singles_budget"], round(bankroll - kicker, 2))
@@ -52,7 +50,7 @@ class EqualPayoutSizingTests(unittest.TestCase):
                 self.assertEqual(leg["stake"], round(leg["stake"], 2))
 
     def test_stakes_inverse_to_decimal_odds_and_payouts_equal(self):
-        sz = compute_equal_payout_sizing(self.PICKS, bankroll=35.0, parlay_stake=1.0)
+        sz = compute_stakes(self.PICKS, bankroll=35.0, parlay_stake=1.0, method="equal")
         decs = [american_to_decimal(p["odds"]) for p in self.PICKS]
         inv_sum = sum(1 / d for d in decs)
         for leg, d in zip(sz["legs"], decs):
@@ -61,7 +59,7 @@ class EqualPayoutSizingTests(unittest.TestCase):
         self.assertAlmostEqual(sz["equal_payout"], 34.0 / inv_sum, places=2)
 
     def test_outcome_matrix_and_two_of_three_guarantee(self):
-        sz = compute_equal_payout_sizing(self.PICKS, bankroll=35.0, parlay_stake=1.0)
+        sz = compute_stakes(self.PICKS, bankroll=35.0, parlay_stake=1.0, method="equal")
         legs = sz["legs"]
         payouts = [leg["payout"] for leg in legs]
         parlay_payout = round(1.0 * math.prod(leg["decimal_odds"] for leg in legs), 2)
@@ -79,7 +77,7 @@ class EqualPayoutSizingTests(unittest.TestCase):
 
     def test_heavy_favorites_do_not_guarantee_two_of_three(self):
         favs = [{"selection": f"T{i}", "odds": -300, "model_prob": 0.8} for i in range(3)]
-        sz = compute_equal_payout_sizing(favs, bankroll=35.0, parlay_stake=1.0)
+        sz = compute_stakes(favs, bankroll=35.0, parlay_stake=1.0, method="equal")
         self.assertFalse(sz["two_of_three_profit_guaranteed"])
         self.assertLess(sz["min_2of3_net"], 0)
         # Holding the other two at -300 (1.333x), leg 1 needs 1/(2*34/35 - 2*0.75) = 2.26x,
@@ -87,13 +85,13 @@ class EqualPayoutSizingTests(unittest.TestCase):
         floor = sz["legs"][0]["min_decimal_odds_2of3"]
         self.assertAlmostEqual(floor, 2.27, places=2)
         repriced = [dict(favs[0], odds=None, decimal_odds=floor)] + favs[1:]
-        self.assertTrue(compute_equal_payout_sizing(repriced, 35.0, 1.0)["two_of_three_profit_guaranteed"])
+        self.assertTrue(compute_stakes(repriced, 35.0, 1.0, method="equal")["two_of_three_profit_guaranteed"])
         # Two -10000 legs already use up the budget: no price for the third keeps the guarantee.
         huge = [{"selection": f"H{i}", "odds": -10000, "model_prob": 0.995} for i in range(3)]
-        self.assertIsNone(compute_equal_payout_sizing(huge, 35.0, 1.0)["legs"][0]["min_decimal_odds_2of3"])
+        self.assertIsNone(compute_stakes(huge, 35.0, 1.0, method="equal")["legs"][0]["min_decimal_odds_2of3"])
 
     def test_dont_take_below_floor(self):
-        sz = compute_equal_payout_sizing(self.PICKS, bankroll=35.0, parlay_stake=1.0)
+        sz = compute_stakes(self.PICKS, bankroll=35.0, parlay_stake=1.0, method="equal")
         for leg, pick in zip(sz["legs"], self.PICKS):
             floor = leg["min_decimal_odds"]
             self.assertGreaterEqual(floor, 1 / pick["model_prob"])
@@ -103,25 +101,23 @@ class EqualPayoutSizingTests(unittest.TestCase):
             self.assertLess(pick["model_prob"] * (floor - 0.01) - 1, 0)
 
     def test_two_of_three_floor_keeps_guarantee(self):
-        sz = compute_equal_payout_sizing(self.PICKS, bankroll=35.0, parlay_stake=1.0)
+        sz = compute_stakes(self.PICKS, bankroll=35.0, parlay_stake=1.0, method="equal")
         floor = sz["legs"][0]["min_decimal_odds_2of3"]
         self.assertIsNotNone(floor)
         repriced = [dict(self.PICKS[0], odds=None, decimal_odds=max(floor, 1.02))] + self.PICKS[1:]
-        self.assertTrue(compute_equal_payout_sizing(repriced, 35.0, 1.0)["two_of_three_profit_guaranteed"])
+        self.assertTrue(compute_stakes(repriced, 35.0, 1.0, method="equal")["two_of_three_profit_guaranteed"])
 
     def test_two_picks_and_validation(self):
-        sz = compute_equal_payout_sizing(self.PICKS[:2], bankroll=20.0, parlay_stake=1.0)
+        sz = compute_stakes(self.PICKS[:2], bankroll=20.0, parlay_stake=1.0, method="equal")
         self.assertIn("2/2", sz["outcomes"])
         self.assertNotIn("min_2of3_net", sz)
-        single = compute_equal_payout_sizing(self.PICKS[:1], bankroll=10.0, parlay_stake=1.0)
+        single = compute_stakes(self.PICKS[:1], bankroll=10.0, parlay_stake=1.0, method="equal")
         self.assertEqual(single["parlay_stake"], 0.0)
         self.assertEqual(single["legs"][0]["stake"], 10.0)
         with self.assertRaises(ValueError):
-            compute_equal_payout_sizing(self.PICKS, bankroll=1.0, parlay_stake=1.0)
-        self.assertIsNone(compute_equal_payout_sizing([], 35.0))
+            compute_stakes(self.PICKS, bankroll=1.0, parlay_stake=1.0, method="equal")
+        self.assertIsNone(compute_stakes([], 35.0, method="equal"))
 
-
-# ===== Card building =====
 
 def _odds_rows(game_id, home, away, tip, ml, spread):
     base = {"game_id": game_id, "commence_time": tip, "home_team": home, "away_team": away,
@@ -196,32 +192,31 @@ class BuildDailyCardTests(unittest.TestCase):
             ],
         }
 
-    def build(self, **kw):
+    def _params(self, **kw):
         params = dict(
             odds_df=self.odds, props_df=self.props, injuries_by_team=self.injuries,
             team_stats=pd.DataFrame(), player_stats=pd.DataFrame(), now=NOW,
             predict_game_fn=fake_game, predict_spread_fn=fake_spread, predict_prop_fn=fake_prop,
         )
         params.update(kw)
-        return build_daily_card(**params)
+        return params
+
+    def build(self, **kw):
+        return build_daily_card(**self._params(**kw))
 
     def _all_selected(self, card):
         return card["overall_top3"] + card["diversified_top3"] + card["next_best"]
 
     def score(self, **kw):
-        params = dict(
-            odds_df=self.odds, props_df=self.props, injuries_by_team=self.injuries,
-            team_stats=pd.DataFrame(), player_stats=pd.DataFrame(), now=NOW,
-            predict_game_fn=fake_game, predict_spread_fn=fake_spread, predict_prop_fn=fake_prop,
-        )
-        params.update(kw)
-        return score_slate(**params)
+        return score_slate(**self._params(**kw))
 
     def test_out_players_excluded_and_reported(self):
         card = self.build()
         names = {p.get("player_name") for p in self._all_selected(card)}
         self.assertNotIn("Star Out", names)
-        self.assertTrue(any(p["player_name"] == "Star Out" and "Out" in p["reason"] for p in card["passed_over"]))
+        star = [p for p in card["passed_over"] if p["player_name"] == "Star Out"]
+        self.assertEqual(len(star), 1)
+        self.assertIn("Out", star[0]["reason"])
 
     def test_questionable_flagged_and_teammate_out_noted(self):
         card = self.build()
@@ -440,14 +435,6 @@ class BuildDailyCardTests(unittest.TestCase):
             save_card.assert_called_once()
             save_slate.assert_not_called()
 
-    def test_assemble_keeps_out_players_in_passed_over(self):
-        card = assemble_card(self.score(), min_ev=0.05, now=NOW)
-        star = [p for p in card["passed_over"] if p["player_name"] == "Star Out"]
-        self.assertEqual(len(star), 1)
-        self.assertIn("Out", star[0]["reason"])
-
-
-# ===== Settlement =====
 
 class SettlementTests(unittest.TestCase):
     def setUp(self):

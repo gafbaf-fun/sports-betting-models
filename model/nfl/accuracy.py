@@ -16,7 +16,6 @@ import argparse
 import json
 import math
 import os
-import re
 import sqlite3
 import sys
 
@@ -33,7 +32,6 @@ MIN_CELL_N = 20
 MIN_FACTOR_N = 100
 
 ACCURACY_SUMMARY_PATH = os.path.join(_ROOT, "data", "nfl_accuracy_summary.json")
-NFL_ACCURACY_SUMMARY_PATH = ACCURACY_SUMMARY_PATH
 
 # prop_type -> column in nfl_player_week_stats (see espn_props._PROP_ACTUAL_FIELDS
 # settlement fields, mapped onto player-week-stats columns). Anytime TD actual
@@ -52,16 +50,8 @@ PROP_STAT_MAP = {
 }
 
 
-# ---------------------------------------------------------------------------
-# helpers
-# ---------------------------------------------------------------------------
 
 def _finite(v):
-    try:
-        if v is None or pd.isna(v):
-            return None
-    except (TypeError, ValueError):
-        pass
     try:
         f = float(v)
     except (TypeError, ValueError):
@@ -89,61 +79,13 @@ def _read_table(db_path, table):
         conn.row_factory = sqlite3.Row
         df = pd.DataFrame([dict(r) for r in conn.execute(f"SELECT * FROM {table}")])
         if table in ("nfl_predictions", "nfl_prop_predictions") and not df.empty:
-            df = _attach_row_features(conn, df)
+            from model.nfl.database import _attach_features
+            df = _attach_features(df, conn=conn)
         return df
     except sqlite3.Error:
         return pd.DataFrame()
     finally:
         conn.close()
-
-
-def _parse_features(value):
-    if value is None:
-        return {}
-    if isinstance(value, dict):
-        return dict(value)
-    try:
-        if pd.isna(value):
-            return {}
-    except (TypeError, ValueError):
-        pass
-    try:
-        parsed = json.loads(value) if isinstance(value, str) else value
-    except (ValueError, TypeError):
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
-def _attach_row_features(conn, df):
-    if "feature_hash" not in df.columns:
-        if "features" not in df.columns:
-            df = df.copy(); df["features"] = [{} for _ in range(len(df))]
-        return df
-    df = df.copy()
-    fmap = {}
-    try:
-        from model.nfl.database import load_feature_sets
-        fmap = load_feature_sets(conn=conn)
-    except Exception:
-        fmap = {}
-    df["features"] = [dict(fmap.get(h) or {}) if isinstance(h, str) else {} for h in df["feature_hash"]]
-    return df
-
-
-def _is_binary_td(prop_type):
-    pt = str(prop_type or "").strip().lower()
-    if not pt:
-        return False
-    if "anytime" in pt:
-        return True
-    if "touchdown scorer" in pt or pt.endswith(" td scorer"):
-        return True
-    return bool(re.search(r"(2\+|3\+).*\btd", pt) or re.search(r"\btd.*(2\+|3\+)", pt))
-
-
-def _is_anytime_td(prop_type):
-    pt = str(prop_type or "").strip().lower()
-    return "anytime" in pt or "touchdown scorer" in pt
 
 
 def _american_to_decimal(price):
@@ -264,9 +206,6 @@ def _outcome(actual_diff):
     return "win" if actual_diff > 0 else "loss"
 
 
-# ---------------------------------------------------------------------------
-# grading
-# ---------------------------------------------------------------------------
 
 def grade_team_predictions(db_path=None, source="live", season=None, week=None, which="latest"):
     """Grade team predictions against completed games. One row per (game, source)."""
@@ -358,7 +297,7 @@ def grade_team_predictions(db_path=None, source="live", season=None, week=None, 
                     over_out = _outcome(diff)
                     ou_result = over_out if ou_pick == "over" else ("push" if over_out == "push" else ("loss" if over_out == "win" else "win"))
 
-        features = rec.get("features") if isinstance(rec.get("features"), dict) else _parse_features(rec.get("features_json"))
+        features = rec["features"]
         row = {
             "game_id": rec.get("game_id"), "season": rec.get("season") if _finite(rec.get("season")) is not None else rec.get("season_game"),
             "week": rec.get("week") if "week" in rec else rec.get("week_game"),
@@ -396,8 +335,6 @@ def grade_team_predictions(db_path=None, source="live", season=None, week=None, 
         # week from game if pred week missing
         if row["week"] is None and "week_game" in rec:
             row["week"] = rec.get("week_game")
-        if row["season"] is None and "season_game" in rec:
-            row["season"] = rec.get("season_game")
         for k, v in features.items():
             col = k if k not in row else f"feat_{k}"
             row[col] = v
@@ -470,7 +407,7 @@ def grade_prop_predictions(db_path=None, source="live", season=None, week=None, 
         proj_mean = _finite(rec.get("proj_mean"))
         line = _finite(rec.get("line"))
         p_over, p_under = _finite(rec.get("p_over")), _finite(rec.get("p_under"))
-        features = rec.get("features") if isinstance(rec.get("features"), dict) else _parse_features(rec.get("features_json"))
+        features = rec["features"]
         game = game_lookup.get(str(rec.get("game_id")), {})
         home_team, away_team = game.get("home_team"), game.get("away_team")
         team = rec.get("team")
@@ -484,10 +421,9 @@ def grade_prop_predictions(db_path=None, source="live", season=None, week=None, 
         if spread is not None and is_home is not None:
             # player's team favored if (home & spread<0) or (away & spread>0)
             fav = 1 if (is_home == 1 and spread < 0) or (is_home == 0 and spread > 0) else 0
-        binary_td = _is_binary_td(prop_type)
-        anytime_td = _is_anytime_td(prop_type)
+        binary_td = PROP_STAT_MAP[prop_type] == "anytime_tds"
         actual_raw = actual
-        if anytime_td:
+        if binary_td:
             actual = 1.0 if actual > 0 else 0.0
         line_kind = str(rec.get("line_kind") or ("synthetic" if (rec.get("source") or "live") == "backtest" else "book"))
         over_only_flag = False
@@ -506,10 +442,7 @@ def grade_prop_predictions(db_path=None, source="live", season=None, week=None, 
         push = (line is not None and abs(actual_raw - line) <= 1e-9 and abs(line - round(line)) < 1e-9 and not binary_td)
         hit_over = None
         if binary_td:
-            if anytime_td:
-                hit_over = 1 if actual > 0 else 0
-            elif line is not None:
-                hit_over = 1 if actual_raw > line else 0
+            hit_over = 1 if actual > 0 else 0
         elif line is not None and not push:
             hit_over = 1 if actual_raw > line else 0
         if over_only:
@@ -544,7 +477,7 @@ def grade_prop_predictions(db_path=None, source="live", season=None, week=None, 
             "actual": actual, "actual_raw": actual_raw,
             "error": (actual - proj_mean) if proj_mean is not None else None,
             "over_only": bool(over_only), "is_binary_td": bool(binary_td),
-            "is_anytime_td": bool(anytime_td), "line_kind": line_kind,
+            "is_anytime_td": bool(binary_td), "line_kind": line_kind,
             "odds_estimated": bool(odds_est), "has_real_price": bool(has_real_price),
             "chosen_price": chosen_price, "decimal_odds": decimal_odds,
             "break_even": break_even, "profit_flat": profit_flat,
@@ -565,14 +498,6 @@ def grade_prop_predictions(db_path=None, source="live", season=None, week=None, 
     result.attrs["n_total"] = int(len(rows) + excluded)
     return result
 
-
-# ---------------------------------------------------------------------------
-# summarization
-# ---------------------------------------------------------------------------
-
-def _clean_float(v):
-    f = _finite(v)
-    return None if f is None else float(f)
 
 
 def _metrics(actual, pred):
@@ -708,14 +633,8 @@ def _prop_residual_factor(sub):
                "p_over", "p_under", "p_push", "line", "hit_over", "model_side_won", "edge_prob",
                "model_side_prob", "over_price", "under_price", "chosen_price", "decimal_odds",
                "break_even", "profit_flat", "error", "is_home", "is_favorite"}
-    candidates = []
-    for c in dict_features:
-        if c in work.columns:
-            candidates.append(c)
-        else:
-            candidates.append(c)
     results = []
-    for col in sorted(candidates):
+    for col in sorted(dict_features):
         if col in exclude:
             continue
         if col in work.columns:
@@ -752,13 +671,10 @@ def _prop_residual_factor(sub):
     return results
 
 
-def _factor_analysis(df, error_col, group_col=None):
+def _factor_analysis(df, error_col):
     """Spearman(feature, signed error) for every numeric feature column."""
     if df is None or df.empty or error_col not in df.columns:
         return []
-    groups = [None]
-    if group_col and group_col in df.columns:
-        groups = list(pd.Series(df[group_col]).dropna().unique())
     features = []
     # feature columns: numeric columns excluding known non-feature fields
     exclude = {"game_id", "season", "week", "pred_margin", "pred_total", "pred_home_prob",
@@ -781,18 +697,16 @@ def _factor_analysis(df, error_col, group_col=None):
         if not candidates:
             candidates = list(dict_features)
     results = []
-    for grp in groups:
-        sub = df if grp is None else df[df[group_col] == grp]
-        for col in candidates:
-            if col in ("features", "features_json"):
-                continue
-            rho, p, n = _spearman(sub[col] if col in sub else [], sub[error_col] if error_col in sub else [])
-            if rho is None or n < MIN_FACTOR_N:
-                # still need to report? Spec: report top factors passing thresholds; low-sample flagged metrics elsewhere.
-                continue
-            results.append({"feature": col, "group": (None if grp is None else str(grp)),
-                            "error": error_col, "rho": rho, "p_value": p, "n": n,
-                            "low_sample": bool(n < MIN_FACTOR_N)})
+    for col in candidates:
+        if col in ("features", "features_json"):
+            continue
+        rho, p, n = _spearman(df[col] if col in df else [], df[error_col] if error_col in df else [])
+        if rho is None or n < MIN_FACTOR_N:
+            # still need to report? Spec: report top factors passing thresholds; low-sample flagged metrics elsewhere.
+            continue
+        results.append({"feature": col, "group": None,
+                        "error": error_col, "rho": rho, "p_value": p, "n": n,
+                        "low_sample": bool(n < MIN_FACTOR_N)})
     _apply_bh(results, lambda r: r.get("group"))
     results.sort(key=lambda r: -abs(r["rho"]))
     return results
@@ -824,9 +738,7 @@ def _segments(df, keys_fn, error_col):
         return out
     labels = keys_fn(df)
     tmp = df.copy(); tmp["_seg"] = labels
-    for label, grp in tmp.groupby("_seg", dropna=False):
-        if label is None or (isinstance(label, float) and math.isnan(label)):
-            continue
+    for label, grp in tmp.groupby("_seg"):
         err = pd.to_numeric(grp[error_col], errors="coerce") if error_col in grp else pd.Series(dtype=float)
         n = int(err.notna().sum())
         out[str(label)] = {
@@ -851,9 +763,7 @@ def _week_bucket(row):
         return "week_1_6"
     if w <= 12:
         return "week_7_12"
-    if w <= 18:
-        return "week_13_18"
-    return "playoffs"
+    return "week_13_18"
 
 
 def _feature_typical_stats(records):
@@ -870,8 +780,6 @@ def _feature_typical_stats(records):
     stats = {}
     for name, vals in values.items():
         arr = np.asarray(vals, dtype=float)
-        if arr.size == 0:
-            continue
         median = float(np.median(arr))
         q75, q25 = np.percentile(arr, [75, 25]) if arr.size else (median, median)
         scale = float(q75 - q25)
@@ -929,8 +837,8 @@ def _notable_features(features, stats, limit=12):
             continue
         scale = st.get("scale") or 0.0
         score = abs(float(f) - st["median"]) / scale if scale > 0 else 0.0
-        ranked.append({"feature": str(name), "value": _clean_float(f),
-                       "typical": _clean_float(st["median"]), "score": _clean_float(score)})
+        ranked.append({"feature": str(name), "value": _finite(f),
+                       "typical": _finite(st["median"]), "score": _finite(score)})
     ranked.sort(key=lambda r: (-(r["score"] or 0.0), r["feature"]))
     return ranked[:limit]
 
@@ -961,7 +869,6 @@ def summarize_accuracy(graded_team=None, graded_props=None):
                "team": {}, "props": {}, "biggest_misses": {"team": [], "props": []},
                "factor_analysis": {"team": [], "props": []}, "segments": {"team": {}, "props": {}}}
 
-    # ---- Team ----
     if not team_df.empty:
         t = team_df
         margin = _metrics(t.get("actual_margin"), t.get("pred_margin"))
@@ -1024,24 +931,22 @@ def summarize_accuracy(graded_team=None, graded_props=None):
         summary["team"] = team_summary
         summary["n_team_games"] = int(len(t))
 
-        # biggest misses
         if "margin_error" in t:
             top = t.reindex(pd.to_numeric(t["margin_error"], errors="coerce").abs().sort_values(ascending=False).index).head(10)
             _team_stats = _feature_typical_stats(t.to_dict(orient="records"))
             for rec in top.to_dict(orient="records"):
-                _feats = {k: _clean_float(v) if _finite(v) is not None else v for k, v in (rec.get("features") or {}).items()}
+                _feats = {k: _finite(v) if _finite(v) is not None else v for k, v in (rec.get("features") or {}).items()}
                 summary["biggest_misses"]["team"].append({
                     "game_id": rec.get("game_id"), "home_team": rec.get("home_team"), "away_team": rec.get("away_team"),
-                    "season": _clean_float(rec.get("season")), "week": _clean_float(rec.get("week")),
-                    "pred_margin": _clean_float(rec.get("pred_margin")), "actual_margin": _clean_float(rec.get("actual_margin")),
-                    "margin_error": _clean_float(rec.get("margin_error")),
-                    "pred_total": _clean_float(rec.get("pred_total")), "actual_total": _clean_float(rec.get("actual_total")),
-                    "market_spread": _clean_float(rec.get("market_spread")), "market_total": _clean_float(rec.get("market_total")),
+                    "season": _finite(rec.get("season")), "week": _finite(rec.get("week")),
+                    "pred_margin": _finite(rec.get("pred_margin")), "actual_margin": _finite(rec.get("actual_margin")),
+                    "margin_error": _finite(rec.get("margin_error")),
+                    "pred_total": _finite(rec.get("pred_total")), "actual_total": _finite(rec.get("actual_total")),
+                    "market_spread": _finite(rec.get("market_spread")), "market_total": _finite(rec.get("market_total")),
                     "features": _feats,
                     "notable_features": _notable_features(_feats, _team_stats),
                 })
 
-        # factor analysis
         team_factors = []
         for err_col in ("margin_error", "total_error"):
             facs = _factor_analysis(t, err_col)
@@ -1059,10 +964,6 @@ def summarize_accuracy(graded_team=None, graded_props=None):
         team_summary["ats_no_pick_n"] = int(t["ats_no_pick"].sum()) if "ats_no_pick" in t else 0
         team_summary["ou_no_pick_n"] = int(t["ou_no_pick"].sum()) if "ou_no_pick" in t else 0
 
-        # segments
-        def _seg_keys(df):
-            # combined multi-segment dict handled separately below
-            return None
         segs = {}
         if "market_spread" in t:
             segs["home_favorite"] = _segments(t, lambda d: np.where(pd.to_numeric(d["market_spread"], errors="coerce") < 0, "home_favorite",
@@ -1090,10 +991,7 @@ def summarize_accuracy(graded_team=None, graded_props=None):
         summary["team"] = {"n": 0, "margin": {"n": 0, "mae": None, "bias": None, "rmse": None, "low_sample": True},
                            "total": {"n": 0, "mae": None, "bias": None, "rmse": None, "low_sample": True}}
 
-    # ---- Props ----
-    ungradeable = 0
-    if isinstance(prop_df, pd.DataFrame):
-        ungradeable = int(prop_df.attrs.get("ungradeable_excluded", 0) or 0)
+    ungradeable = int(prop_df.attrs.get("ungradeable_excluded", 0) or 0)
     summary["n_prop_ungradeable"] = ungradeable
     if not prop_df.empty:
         p = prop_df
@@ -1201,14 +1099,14 @@ def summarize_accuracy(graded_team=None, graded_props=None):
             _prop_stats_cache = {}
             for rec in ranked:
                 _prop_stats = _grouped_typical_stats(p, rec, _prop_stats_cache)
-                _feats = {k: _clean_float(v) if _finite(v) is not None else v for k, v in (rec.get("features") or {}).items()}
+                _feats = {k: _finite(v) if _finite(v) is not None else v for k, v in (rec.get("features") or {}).items()}
                 summary["biggest_misses"]["props"].append({
                     "game_id": rec.get("game_id"), "player_id": rec.get("player_id"), "player_name": rec.get("player_name"),
                     "prop_type": rec.get("prop_type"), "position": rec.get("position"),
-                    "line": _clean_float(rec.get("line")), "proj_mean": _clean_float(rec.get("proj_mean")),
-                    "proj_std": _clean_float(rec.get("proj_std")), "actual": _clean_float(rec.get("actual")),
-                    "error": _clean_float(rec.get("error")),
-                    "z": _clean_float(_z(rec)),
+                    "line": _finite(rec.get("line")), "proj_mean": _finite(rec.get("proj_mean")),
+                    "proj_std": _finite(rec.get("proj_std")), "actual": _finite(rec.get("actual")),
+                    "error": _finite(rec.get("error")),
+                    "z": _finite(_z(rec)),
                     "features": _feats,
                     "notable_features": _notable_features(_feats, _prop_stats),
                 })
@@ -1401,11 +1299,6 @@ def _fmt_pct(v):
 # the maintainer runs --backfill deliberately)
 # ---------------------------------------------------------------------------
 
-def _serialize_features(d):
-    # Features are stored deduped by hash in database.py; rows carry the dict.
-    return d or {}
-
-
 def _backfill_team_rows(db_path, seasons=None):
     """Walk-forward team rows (source='backtest') reusing backtest machinery."""
     rows = []
@@ -1466,14 +1359,14 @@ def _backfill_team_rows(db_path, seasons=None):
                 "home_team": rec.get("home_team"), "away_team": rec.get("away_team"),
                 "pred_margin": _finite(signal_a.get("pred_margin")),
                 "pred_total": _finite(signal_a.get("pred_total")),
-                "consensus_margin": _clean_float(consensus_margin),
-                "consensus_total": _clean_float(consensus_total),
+                "consensus_margin": _finite(consensus_margin),
+                "consensus_total": _finite(consensus_total),
                 "signal_a_home_prob": prob_a, "signal_b_home_prob": prob_b,
-                "consensus_home_prob": _clean_float(consensus_prob) if _finite(consensus_prob) is not None else (prob_a if prob_a is not None else prob_b),
+                "consensus_home_prob": _finite(consensus_prob) if _finite(consensus_prob) is not None else (prob_a if prob_a is not None else prob_b),
                 "model_version": "walkforward_v1",
-                "features": _serialize_features(features),
+                "features": features,
                 "market_spread": market_spread, "market_total": market_total,
-                "market_home_prob": _clean_float(vegas_prob),
+                "market_home_prob": _finite(vegas_prob),
                 "source": "backtest",
             })
     return rows
@@ -1490,7 +1383,7 @@ def _backfill_prop_rows(db_path, seasons=None):
     from model.nfl.prop_predictor import distribution_probs
     df = build_nfl_prop_training_dataset(db_path)
     if df is None or len(df) == 0 or "season" not in df.columns:
-        return rows
+        return rows, errors
     df = df.copy()
     df["_season_num"] = pd.to_numeric(df["season"], errors="coerce")
     wanted = [int(s) for s in seasons] if seasons else sorted(set(int(s) for s in df["_season_num"].dropna().unique()))
@@ -1533,12 +1426,12 @@ def _backfill_prop_rows(db_path, seasons=None):
                     "position": rec.get("position") or rec.get("position_bucket"),
                     "prop_type": prop_type, "line": ref_line, "line_kind": "synthetic",
                     "over_price": None, "under_price": None, "odds_estimated": 1,
-                    "proj_mean": _clean_float(block["proj_mean"][idx_i]) if "proj_mean" in block and len(block["proj_mean"]) > idx_i else _clean_float(probs.get("proj_mean")),
-                    "proj_median": _clean_float(block["proj_median"][idx_i]) if "proj_median" in block and len(block["proj_median"]) > idx_i else _clean_float(probs.get("proj_median")),
-                    "proj_std": _clean_float(block["proj_std"][idx_i]) if "proj_std" in block and len(block["proj_std"]) > idx_i else _clean_float(probs.get("proj_std")),
-                    "p_over": _clean_float(probs.get("p_over")), "p_under": _clean_float(probs.get("p_under")), "p_push": _clean_float(probs.get("p_push")),
+                    "proj_mean": _finite(block["proj_mean"][idx_i]) if "proj_mean" in block and len(block["proj_mean"]) > idx_i else _finite(probs.get("proj_mean")),
+                    "proj_median": _finite(block["proj_median"][idx_i]) if "proj_median" in block and len(block["proj_median"]) > idx_i else _finite(probs.get("proj_median")),
+                    "proj_std": _finite(block["proj_std"][idx_i]) if "proj_std" in block and len(block["proj_std"]) > idx_i else _finite(probs.get("proj_std")),
+                    "p_over": _finite(probs.get("p_over")), "p_under": _finite(probs.get("p_under")), "p_push": _finite(probs.get("p_push")),
                     "min_profitable_over_odds": None, "min_profitable_under_odds": None,
-                    "features": _serialize_features(features),
+                    "features": features,
                 })
     return rows, errors
 
@@ -1558,16 +1451,8 @@ def backfill_backtest_predictions(db_path, seasons=None, kinds=("team", "props")
     prop_rows = []
     if "team" in kinds:
         team_rows = _backfill_team_rows(db_path, seasons=seasons)
-        if isinstance(team_rows, tuple):
-            team_rows, terr = team_rows
-            errors.extend(terr or [])
     if "props" in kinds:
-        pres = _backfill_prop_rows(db_path, seasons=seasons)
-        if isinstance(pres, tuple):
-            prop_rows, perr = pres
-            errors.extend(perr or [])
-        else:
-            prop_rows = pres
+        prop_rows, errors = _backfill_prop_rows(db_path, seasons=seasons)
     if errors:
         raise RuntimeError(f"backfill generation failed: {errors}")
     counts = {"team": 0, "props": 0, "per_season": {"team": {}, "props": {}}, "errors": errors}
@@ -1675,9 +1560,6 @@ def load_accuracy_summary(path=None):
     return data
 
 
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="NFL prediction accuracy report card")
@@ -1704,9 +1586,6 @@ def main(argv=None):
         except Exception as exc:
             print(json.dumps({"backfill": {"error": f"{type(exc).__name__}: {exc}", "team": 0, "props": 0}}, indent=2), file=sys.stderr)
             print(f"backfill failed: {type(exc).__name__}: {exc}", file=sys.stderr)
-            return 1
-        if counts.get("errors"):
-            print(json.dumps({"backfill": counts}, indent=2))
             return 1
         print(json.dumps({"backfill": counts}, indent=2))
         return 0

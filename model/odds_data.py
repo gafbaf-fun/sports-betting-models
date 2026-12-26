@@ -286,33 +286,6 @@ def parse_odds_data(data, bookmaker_filter=None):
     return records
 
 
-def get_best_odds(odds_df, market_type="h2h"):
-    """Get the best available odds per game across bookmakers."""
-    if odds_df.empty:
-        return pd.DataFrame()
-    market_df = odds_df[odds_df["market_type"] == market_type]
-    if market_df.empty or market_type != "h2h":
-        return market_df.copy()
-
-    rows = []
-    for game_id, grp in market_df.groupby("game_id", sort=False):
-        hb = grp.loc[grp["home_price"].idxmax()]
-        ab = grp.loc[grp["away_price"].idxmax()]
-        rows.append({
-            "game_id": game_id,
-            "commence_time": hb["commence_time"],
-            "home_team": hb["home_team"],
-            "away_team": hb["away_team"],
-            "best_home_odds": hb["home_price"],
-            "best_home_book": hb["bookmaker"],
-            "best_away_odds": ab["away_price"],
-            "best_away_book": ab["bookmaker"],
-            "home_implied_prob": american_to_implied_prob(hb["home_price"]),
-            "away_implied_prob": american_to_implied_prob(ab["away_price"]),
-        })
-    return pd.DataFrame(rows)
-
-
 def get_consensus_odds(odds_df, market_type="h2h"):
     """Get odds and implied probabilities per game."""
     if odds_df.empty:

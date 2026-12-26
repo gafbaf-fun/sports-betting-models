@@ -91,7 +91,7 @@ class FeedTests(unittest.TestCase):
         self.fetch_nfl_player_props.assert_not_called()
 
     def test_outdoor_and_injury_failure(self):
-        self.fetch_nfl_player_props.return_value = pd.DataFrame([_scored_row(injury_status="Out")])
+        self.fetch_nfl_player_props.return_value = (pd.DataFrame([_scored_row(injury_status="Out")]), None)
         self.fetch_espn_nfl_injuries.side_effect = OSError("offline")
         self.fetch_espn_nfl_weather.return_value = {ESPN1: {"wind": 19}}
         slate = pc.score_nfl_props_slate(now=NOW)

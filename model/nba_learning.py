@@ -12,7 +12,7 @@ from model.calibration import calculate_prob_bin_factors
 from model.database import get_connection, save_game_result
 from model.nba_data import fetch_recent_game_results, fetch_team_stats
 from model.predictor import predict_game
-from model.utils import abbrev_to_team, team_to_abbrev  # noqa: F401
+from model.utils import team_to_abbrev
 
 
 def learn_from_completed_games(days_back=7, verbose=True):

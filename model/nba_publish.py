@@ -16,6 +16,8 @@ import shutil
 import tempfile
 from contextlib import contextmanager
 
+import joblib
+
 
 def _nba_common_model_files():
     # Local import to avoid circular import at module load time.
@@ -44,12 +46,6 @@ def _atomic_copy(src, dst):
         raise
 
 
-def _load_joblib(path):
-    import joblib
-
-    return joblib.load(path)
-
-
 def _is_metadata_file(name):
     return name.endswith("_model_metadata.pkl")
 
@@ -73,14 +69,14 @@ def _required_staged_files(staging_dir):
             raise ValueError(f"missing required staged file: {label}")
 
     try:
-        team_meta = _load_joblib(team_meta_path)
+        team_meta = joblib.load(team_meta_path)
     except Exception as exc:
         raise ValueError(f"unreadable staged team metadata: {exc}") from exc
     if not isinstance(team_meta, dict):
         raise ValueError("staged team metadata must be a dict")
 
     try:
-        player_meta = _load_joblib(player_meta_path)
+        player_meta = joblib.load(player_meta_path)
     except Exception as exc:
         raise ValueError(f"unreadable staged player metadata: {exc}") from exc
     if not isinstance(player_meta, dict):
@@ -96,10 +92,6 @@ def _required_staged_files(staging_dir):
     missing = [name for name in required if not os.path.exists(os.path.join(staging_dir, name))]
     if missing:
         raise ValueError("missing required staged file(s): " + ", ".join(sorted(missing)))
-
-    # If declared, the presence check above already enforced it. Keep explicit.
-    if calibrator_declared and not os.path.exists(os.path.join(staging_dir, calibrator_name)):
-        raise ValueError(f"missing required staged file: {calibrator_name}")
 
     # Return ordered list: non-metadata first, metadata last.
     non_meta = [n for n in required if not _is_metadata_file(n)]
@@ -134,7 +126,6 @@ def _smoke_test_staged_models(staging_dir):
     margin = team.predict_margin(matchup_features=team_features)
     if margin is None or not math.isfinite(float(margin)):
         raise ValueError("staged team model smoke test: margin prediction unavailable")
-    float(margin)  # ensure numeric
 
     props = PlayerPropModelTrainer()
     if not props.load_models(staging_dir):

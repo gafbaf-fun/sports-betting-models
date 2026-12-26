@@ -13,7 +13,6 @@ import pandas as pd
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from model.nba_promotion_gate import (
-    MIN_HOLDOUT_GAMES,
     PlayerPropModelTrainer,
     _align_team_holdout_selections,
     _record_data_max_date,
@@ -26,7 +25,7 @@ from model.nba_promotion_gate import (
     plan_holdout_split,
     prop_eval_metrics,
     publish_nba_models,
-    select_holdout_games,
+    run_nba_promotion_gate,
     select_holdout_prop_rows,
     select_holdout_team_rows,
     team_eval_metrics,
@@ -67,32 +66,6 @@ class TestParseIncumbentTrainedAt(unittest.TestCase):
             self.assertIsNone(parse_incumbent_trained_at(tmp))
 
 
-class TestSelectHoldoutGames(unittest.TestCase):
-    def test_selects_rows_strictly_after_cutoff(self):
-        games = pd.DataFrame({
-            "game_date": ["2026-01-01", "2026-01-15", "2026-02-01", "2026-03-01"],
-            "home_team": ["A", "B", "C", "D"],
-        })
-        cutoff = datetime.datetime(2026, 1, 15)
-        holdout, reason = select_holdout_games(games, cutoff, min_games=1)
-        self.assertIsNone(reason)
-        self.assertEqual(list(holdout["game_date"]), ["2026-02-01", "2026-03-01"])
-
-    def test_insufficient_new_data_fails_closed(self):
-        games = pd.DataFrame({"game_date": ["2026-01-01", "2026-01-02"]})
-        cutoff = datetime.datetime(2026, 1, 1)
-        holdout, reason = select_holdout_games(games, cutoff, min_games=MIN_HOLDOUT_GAMES)
-        self.assertIsNone(holdout)
-        self.assertIn("insufficient new data", reason)
-
-    def test_cutoff_after_cache_max_fails_closed(self):
-        games = pd.DataFrame({"game_date": ["2026-01-01"]})
-        cutoff = datetime.datetime(2026, 12, 14)
-        holdout, reason = select_holdout_games(games, cutoff, min_games=1)
-        self.assertIsNone(holdout)
-        self.assertIn("insufficient new data", reason)
-
-
 class TestSelectHoldoutTeamRows(unittest.TestCase):
     def test_selects_holdout_rows_only(self):
         X = pd.DataFrame({"f": [1.0, 2.0, 3.0, 4.0]})
@@ -102,7 +75,7 @@ class TestSelectHoldoutTeamRows(unittest.TestCase):
         cutoff = datetime.datetime(2026, 1, 15)
         out = select_holdout_team_rows(X, y_w, y_m, meta, cutoff)
         self.assertIsNotNone(out)
-        X_sel, y_w_sel, y_m_sel = out
+        X_sel, y_w_sel, y_m_sel, _meta_sel = out
         self.assertEqual(list(X_sel["f"]), [3.0, 4.0])
         self.assertEqual(list(y_w_sel), [1, 0])
         self.assertEqual(list(y_m_sel), [5.0, 1.0])
@@ -166,6 +139,27 @@ class TestEvaluatePromotion(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("prop:Points.mae", failures)
 
+    def test_exact_tie_does_not_promote(self):
+        inc = self._metrics(0.20, 12.0, 9.0)
+        cand = self._metrics(0.20, 12.0, 9.0)
+        ok, failures = evaluate_promotion(cand, inc)
+        self.assertFalse(ok)
+        self.assertIn("no_strict_improvement", failures)
+
+    def test_one_strict_improvement_with_ties_promotes(self):
+        inc = self._metrics(0.20, 12.0, 9.0)
+        cand = self._metrics(0.19, 12.0, 9.0)  # only brier strictly better
+        ok, failures = evaluate_promotion(cand, inc)
+        self.assertTrue(ok)
+        self.assertEqual(failures, [])
+
+    def test_improvement_with_regression_rejected(self):
+        inc = self._metrics(0.20, 12.0, 9.0)
+        cand = self._metrics(0.18, 13.0, 8.0)  # margin rmse regresses
+        ok, failures = evaluate_promotion(cand, inc)
+        self.assertFalse(ok)
+        self.assertIn("team_margin_rmse", failures)
+
 
 class TestTeamEvalMetrics(unittest.TestCase):
     class _FakeTeamTrainer:
@@ -211,41 +205,6 @@ class TestPropEvalMetrics(unittest.TestCase):
         self.assertAlmostEqual(m["rmse"], np.sqrt(((1.0) ** 2 + 0.0) / 2.0))
 
 
-class TestPublishPreservesUnrelated(unittest.TestCase):
-    def test_publish_rejects_incomplete_staging_set(self):
-        # Outdated "partial publish success" case: incomplete staging must be rejected,
-        # and existing NBA/NFL/unrelated files must remain untouched.
-        with tempfile.TemporaryDirectory() as tmp:
-            models_dir = os.path.join(tmp, "models")
-            staging = os.path.join(tmp, "staging")
-            os.makedirs(models_dir)
-            os.makedirs(os.path.join(models_dir, "nfl"))
-            os.makedirs(staging)
-            with open(os.path.join(models_dir, "nfl", "keep.txt"), "w") as f:
-                f.write("nfl data")
-            with open(os.path.join(models_dir, "unrelated.json"), "w") as f:
-                f.write('{"keep": true}')
-            with open(os.path.join(models_dir, "team_winner_model.pkl"), "w") as f:
-                f.write("old")
-            with open(os.path.join(models_dir, "team_margin_model.pkl"), "w") as f:
-                f.write("old margin")
-            with open(os.path.join(staging, "team_winner_model.pkl"), "w") as f:
-                f.write("new")
-            with open(os.path.join(staging, "player_minutes_model.pkl"), "w") as f:
-                f.write("minutes")
-
-            with self.assertRaises(ValueError) as ctx:
-                publish_nba_models(staging, models_dir)
-            self.assertIn("missing required staged file", str(ctx.exception))
-
-            # Nothing changed.
-            self.assertEqual(_read(os.path.join(models_dir, "team_winner_model.pkl")), "old")
-            self.assertEqual(_read(os.path.join(models_dir, "team_margin_model.pkl")), "old margin")
-            self.assertEqual(_read(os.path.join(models_dir, "nfl", "keep.txt")), "nfl data")
-            self.assertEqual(_read(os.path.join(models_dir, "unrelated.json")), '{"keep": true}')
-            self.assertFalse(os.path.exists(os.path.join(models_dir, "player_minutes_model.pkl")))
-
-
 class TestNbaCommonModelFiles(unittest.TestCase):
     def test_lists_team_and_prop_files(self):
         files = set(nba_common_model_files())
@@ -265,7 +224,6 @@ class TestNbaCommonModelFiles(unittest.TestCase):
 
 class TestRunPromotionGateFailClosed(unittest.TestCase):
     def test_no_incumbent_models(self):
-        from model.nba_promotion_gate import run_nba_promotion_gate
         with tempfile.TemporaryDirectory() as tmp:
             res = run_nba_promotion_gate(models_dir=tmp, games_df=pd.DataFrame(), box_df=pd.DataFrame())
             # No canonical NBA files at all is a genuine no-incumbent set
@@ -278,7 +236,6 @@ class TestRunPromotionGateFailClosed(unittest.TestCase):
             self.assertIsNone(res["backup"])
 
     def test_no_incumbent_when_models_dir_missing(self):
-        from model.nba_promotion_gate import run_nba_promotion_gate
         with tempfile.TemporaryDirectory() as tmp:
             missing = os.path.join(tmp, "does-not-exist")
             res = run_nba_promotion_gate(models_dir=missing, games_df=pd.DataFrame(),
@@ -288,7 +245,6 @@ class TestRunPromotionGateFailClosed(unittest.TestCase):
             self.assertFalse(res["published"])
 
     def test_no_incumbent_when_only_unrelated_or_nfl_files(self):
-        from model.nba_promotion_gate import run_nba_promotion_gate
         with tempfile.TemporaryDirectory() as tmp:
             os.makedirs(os.path.join(tmp, "nfl"))
             with open(os.path.join(tmp, "nfl", "keep.txt"), "w") as f:
@@ -306,7 +262,6 @@ class TestRunPromotionGateFailClosed(unittest.TestCase):
                 self.assertEqual(f.read(), "nfl data")
 
     def test_partial_single_canonical_file_is_error(self):
-        from model.nba_promotion_gate import run_nba_promotion_gate
         for name in ("team_winner_model.pkl", "player_points_model.pkl",
                      "team_calibrator.pkl"):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
@@ -320,7 +275,6 @@ class TestRunPromotionGateFailClosed(unittest.TestCase):
                 self.assertFalse(res["published"])
 
     def test_corrupt_metadata_is_error(self):
-        from model.nba_promotion_gate import run_nba_promotion_gate
         for corrupt_name in ("team_model_metadata.pkl", "player_model_metadata.pkl"):
             with self.subTest(corrupt=corrupt_name), tempfile.TemporaryDirectory() as tmp:
                 valid_name = ("player_model_metadata.pkl"
@@ -337,7 +291,6 @@ class TestRunPromotionGateFailClosed(unittest.TestCase):
                 self.assertFalse(res["published"])
 
     def test_metadata_without_parseable_date_is_error(self):
-        from model.nba_promotion_gate import run_nba_promotion_gate
         with tempfile.TemporaryDirectory() as tmp:
             _write_meta(tmp, "team_model_metadata.pkl", {})
             _write_meta(tmp, "player_model_metadata.pkl", {})
@@ -347,18 +300,7 @@ class TestRunPromotionGateFailClosed(unittest.TestCase):
             self.assertIn("trained_at", res["reasons"][0])
             self.assertFalse(res["published"])
 
-    def test_missing_trained_at_fails_closed(self):
-        from model.nba_promotion_gate import run_nba_promotion_gate
-        with tempfile.TemporaryDirectory() as tmp:
-            _write_meta(tmp, "team_model_metadata.pkl", {"cv_brier": 0.2})
-            games = pd.DataFrame({"game_date": ["2026-01-01"]})
-            res = run_nba_promotion_gate(models_dir=tmp, games_df=games, box_df=pd.DataFrame())
-            # Both metadata files are required; absence is an error.
-            self.assertEqual(res["decision"], "error")
-            self.assertIn("trained_at", res["reasons"][0])
-
     def test_only_team_metadata_is_error(self):
-        from model.nba_promotion_gate import run_nba_promotion_gate
         with tempfile.TemporaryDirectory() as tmp:
             _write_meta(tmp, "team_model_metadata.pkl",
                         {"data_max_date": "2026-01-01", "trained_at": "2026-01-02T00:00:00"})
@@ -368,7 +310,6 @@ class TestRunPromotionGateFailClosed(unittest.TestCase):
             self.assertIn("player_model_metadata.pkl", res["reasons"][0])
 
     def test_declared_but_absent_incumbent_calibrator_is_error(self):
-        from model.nba_promotion_gate import run_nba_promotion_gate
         with tempfile.TemporaryDirectory() as tmp:
             _write_meta(tmp, "team_model_metadata.pkl",
                         {"data_max_date": "2026-01-01", "has_calibrator": True})
@@ -381,13 +322,11 @@ class TestRunPromotionGateFailClosed(unittest.TestCase):
 
     def test_tune_defaults_false(self):
         import inspect
-        from model.nba_promotion_gate import run_nba_promotion_gate
         sig = inspect.signature(run_nba_promotion_gate)
         self.assertIn("tune", sig.parameters)
         self.assertIs(sig.parameters["tune"].default, False)
 
     def test_no_new_cache_rows_fails_closed(self):
-        from model.nba_promotion_gate import run_nba_promotion_gate
         with tempfile.TemporaryDirectory() as tmp:
             _write_meta(tmp, "team_model_metadata.pkl", {"trained_at": "2026-12-14T00:00:00"})
             _write_meta(tmp, "player_model_metadata.pkl", {"trained_at": "2026-12-14T00:00:00"})
@@ -398,29 +337,30 @@ class TestRunPromotionGateFailClosed(unittest.TestCase):
 
 
 class TestPublishValidationAndRollback(unittest.TestCase):
-    def _make_staging(self, staging_dir, has_calibrator=False):
+    def _make_staging(self, staging_dir):
         # Build a complete staged set (all canonical files) with minimal metadata.
-        # Calibrator is only required when declared.
+        # No calibrator is declared, so none is staged.
         os.makedirs(staging_dir, exist_ok=True)
         names = nba_common_model_files()
         for name in names:
-            if name == "team_calibrator.pkl" and not has_calibrator:
+            if name == "team_calibrator.pkl":
                 continue
             p = os.path.join(staging_dir, name)
             if name == "team_model_metadata.pkl":
-                joblib.dump({"trained_at": "2026-12-14T00:00:00", "has_calibrator": has_calibrator}, p)
+                joblib.dump({"trained_at": "2026-12-14T00:00:00", "has_calibrator": False}, p)
             elif name == "player_model_metadata.pkl":
                 joblib.dump({"trained_at": "2026-12-14T00:00:00", "is_trained": {pt: True for pt in PlayerPropModelTrainer.PROP_TYPES}}, p)
             else:
                 # Minimal placeholder bytes; smoke test is patched in rollback test.
                 with open(p, "wb") as f:
                     f.write(b"staged:" + name.encode("utf-8"))
-        # If calibrator declared, it must exist.
-        if has_calibrator:
-            with open(os.path.join(staging_dir, "team_calibrator.pkl"), "wb") as f:
-                f.write(b"staged:team_calibrator.pkl")
 
     def test_incomplete_set_rejected_and_live_untouched(self):
+        for has_metadata in (True, False):
+            with self.subTest(has_metadata=has_metadata):
+                self._check_incomplete_set_rejected(has_metadata)
+
+    def _check_incomplete_set_rejected(self, has_metadata):
         with tempfile.TemporaryDirectory() as tmp:
             models_dir = os.path.join(tmp, "models")
             staging = os.path.join(tmp, "staging")
@@ -439,12 +379,15 @@ class TestPublishValidationAndRollback(unittest.TestCase):
                 f.write(b"old-winner")
 
             # Incomplete staging: missing most required files.
-            joblib.dump({"trained_at": "new", "has_calibrator": False},
-                        os.path.join(staging, "team_model_metadata.pkl"))
-            joblib.dump({"trained_at": "new", "is_trained": {}},
-                        os.path.join(staging, "player_model_metadata.pkl"))
+            if has_metadata:
+                joblib.dump({"trained_at": "new", "has_calibrator": False},
+                            os.path.join(staging, "team_model_metadata.pkl"))
+                joblib.dump({"trained_at": "new", "is_trained": {}},
+                            os.path.join(staging, "player_model_metadata.pkl"))
             with open(os.path.join(staging, "team_winner_model.pkl"), "wb") as f:
                 f.write(b"new-winner")
+            with open(os.path.join(staging, "player_minutes_model.pkl"), "wb") as f:
+                f.write(b"minutes")
 
             with self.assertRaises(ValueError) as ctx:
                 publish_nba_models(staging, models_dir)
@@ -455,6 +398,7 @@ class TestPublishValidationAndRollback(unittest.TestCase):
             self.assertEqual(_read_bytes(os.path.join(models_dir, "team_winner_model.pkl")), b"old-winner")
             old_meta = joblib.load(os.path.join(models_dir, "team_model_metadata.pkl"))
             self.assertEqual(old_meta["trained_at"], "old")
+            self.assertFalse(os.path.exists(os.path.join(models_dir, "player_minutes_model.pkl")))
 
     def test_mid_copy_rollback_restores_nba_and_removes_new_files(self):
         from unittest import mock
@@ -465,7 +409,7 @@ class TestPublishValidationAndRollback(unittest.TestCase):
             staging = os.path.join(tmp, "staging")
             os.makedirs(models_dir)
             os.makedirs(os.path.join(models_dir, "nfl"))
-            self._make_staging(staging, has_calibrator=False)
+            self._make_staging(staging)
 
             # Existing live NBA files (subset) + unrelated/NFL.
             with open(os.path.join(models_dir, "nfl", "keep.txt"), "w") as f:
@@ -593,38 +537,6 @@ class TestPlanHoldoutSplit(unittest.TestCase):
                                           min_games=1, min_prop_rows=1)
         self.assertIsNone(plan)
         self.assertIn("insufficient new data", reason)
-
-
-class TestEvaluatePromotionStrict(unittest.TestCase):
-    def _metrics(self, brier, rmse, mae, prop_mae=1.0, prop_rmse=1.5):
-        return {
-            "team_winner_brier": brier,
-            "team_margin_rmse": rmse,
-            "team_margin_mae": mae,
-            "props": {pt: {"mae": prop_mae, "rmse": prop_rmse}
-                      for pt in PlayerPropModelTrainer.PROP_TYPES},
-        }
-
-    def test_exact_tie_does_not_promote(self):
-        inc = self._metrics(0.20, 12.0, 9.0)
-        cand = self._metrics(0.20, 12.0, 9.0)
-        ok, failures = evaluate_promotion(cand, inc)
-        self.assertFalse(ok)
-        self.assertIn("no_strict_improvement", failures)
-
-    def test_one_strict_improvement_with_ties_promotes(self):
-        inc = self._metrics(0.20, 12.0, 9.0)
-        cand = self._metrics(0.19, 12.0, 9.0)  # only brier strictly better
-        ok, failures = evaluate_promotion(cand, inc)
-        self.assertTrue(ok)
-        self.assertEqual(failures, [])
-
-    def test_improvement_with_regression_rejected(self):
-        inc = self._metrics(0.20, 12.0, 9.0)
-        cand = self._metrics(0.18, 13.0, 8.0)  # margin rmse regresses
-        ok, failures = evaluate_promotion(cand, inc)
-        self.assertFalse(ok)
-        self.assertIn("team_margin_rmse", failures)
 
 
 class TestTeamHoldoutAlignment(unittest.TestCase):

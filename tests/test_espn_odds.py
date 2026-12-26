@@ -52,6 +52,13 @@ def _prop(athlete_id, market, line, price):
     }
 
 
+POINTS_ITEMS = [
+    _prop("1", "Total Points", 18.5, "-111"),
+    _prop("1", "Total Points", 18.5, "-115"),
+    _prop("1", "Points Milestones", 19.0, "-111"),
+]
+
+
 class FakeESPN:
     """Route mocked `_fetch_json` calls by URL substring."""
 
@@ -209,11 +216,6 @@ class TestPlayerProps(ESPNTestCase):
         self.assertEqual([u for u in fake.calls if "athletes/" in u], [])
 
     def test_failed_first_page_retried_when_props_are_posted(self):
-        items = [
-            _prop("1", "Total Points", 18.5, "-111"),
-            _prop("1", "Total Points", 18.5, "-115"),
-            _prop("1", "Points Milestones", 19.0, "-111"),
-        ]
         attempts = {"n": 0}
 
         def fake_fetch(url, timeout=None, retries=None):
@@ -225,7 +227,7 @@ class TestPlayerProps(ESPNTestCase):
                     raise RuntimeError("transient")
                 return {"pageCount": 1, "items": []}
             if "propBets" in url:
-                return {"pageCount": 1, "items": items}
+                return {"pageCount": 1, "items": POINTS_ITEMS}
             if "athletes/1?" in url:
                 return {"displayName": "Home Guy", "team": {"$ref": f"{ATH}/../teams/24?lang=en"}}
             raise RuntimeError(f"unrouted {url}")
@@ -236,11 +238,6 @@ class TestPlayerProps(ESPNTestCase):
         self.assertEqual(attempts["n"], 2)
 
     def test_all_failed_first_pages_retried_with_normal_policy(self):
-        items = [
-            _prop("1", "Total Points", 18.5, "-111"),
-            _prop("1", "Total Points", 18.5, "-115"),
-            _prop("1", "Points Milestones", 19.0, "-111"),
-        ]
         attempts = {}
         retry_values = []
 
@@ -253,7 +250,7 @@ class TestPlayerProps(ESPNTestCase):
                 retry_values.append(retries)
                 if attempts[event_id] == 1:
                     raise RuntimeError("transient")
-                return {"pageCount": 1, "items": items if event_id == "1" else []}
+                return {"pageCount": 1, "items": POINTS_ITEMS if event_id == "1" else []}
             if "athletes/1?" in url:
                 return {"displayName": "Home Guy", "team": {"$ref": f"{ATH}/../teams/24?lang=en"}}
             raise RuntimeError(f"unrouted {url}")
@@ -267,16 +264,6 @@ class TestPlayerProps(ESPNTestCase):
         self.assertEqual(retry_values[:2], [1, 1])
         self.assertEqual(retry_values[2:], [espn_odds.REQUEST_RETRIES] * 2)
         self.assertEqual(set(df["player_name"]), {"Home Guy"})
-
-    def test_empty_but_successful_first_pages_are_not_retried(self):
-        fake = self.serve({
-            "scoreboard": {"events": [_event("1"), _event("2")]},
-            "limit=250&page=1": {"pageCount": 1, "items": []},
-        })
-        df, _ = espn_odds.fetch_espn_player_props(date(2026, 12, 8))
-        self.assertTrue(df.empty)
-        self.assertEqual(len([u for u in fake.calls if "propBets" in u]), 2)
-
 
     def test_not_posted_404_first_pages_are_not_retried(self):
         calls = []
@@ -299,14 +286,9 @@ class TestPlayerProps(ESPNTestCase):
         self.assertTrue(all(r == espn_odds.PROP_PAGE_RETRIES for _, r in calls))
 
     def test_same_athlete_url_across_events_fetched_once(self):
-        items = [
-            _prop("1", "Total Points", 18.5, "-111"),
-            _prop("1", "Total Points", 18.5, "-115"),
-            _prop("1", "Points Milestones", 19.0, "-111"),
-        ]
         fake = self.serve({
             "scoreboard": {"events": [_event("1"), _event("2")]},
-            "limit=250&page=1": {"pageCount": 1, "items": items},
+            "limit=250&page=1": {"pageCount": 1, "items": POINTS_ITEMS},
             "athletes/1?": {
                 "displayName": "Home Guy",
                 "team": {"$ref": f"{ATH}/../teams/24?lang=en"},

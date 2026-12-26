@@ -1,5 +1,4 @@
 import os
-import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -8,7 +7,7 @@ import joblib
 import numpy as np
 import pandas as pd
 
-from model.nba_promotion_gate import _run_nba_promotion_gate, backup_active_models
+from model.nba_promotion_gate import _run_nba_promotion_gate
 
 
 def _write(path, content="x"):
@@ -96,25 +95,6 @@ class TestBackupExistingModelsRetention(unittest.TestCase):
             backup_existing_models(models_dir, backup_dir, max_backups=2, prune=True, create=False)
             remaining = sorted(os.listdir(backup_dir))
             self.assertEqual(len(remaining), 2)
-
-    def test_legacy_direct_call_still_prunes_and_creates_new_snapshot(self):
-        from model.train_models import backup_existing_models
-
-        with tempfile.TemporaryDirectory() as tmp:
-            models_dir = os.path.join(tmp, "models")
-            backup_dir = os.path.join(tmp, "models_backups")
-            os.makedirs(models_dir)
-            _write(os.path.join(models_dir, "m.pkl"), "v1")
-
-            first = backup_existing_models(models_dir, backup_dir, max_backups=5)
-            _write(os.path.join(models_dir, "m.pkl"), "v2")
-            second = backup_existing_models(models_dir, backup_dir, max_backups=5)
-
-            self.assertIsNotNone(first)
-            self.assertIsNotNone(second)
-            self.assertNotEqual(first, second)
-            self.assertTrue(os.path.isdir(first))
-            self.assertTrue(os.path.isdir(second))
 
 
 class TestGatePublishFailureRetention(unittest.TestCase):

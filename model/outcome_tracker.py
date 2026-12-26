@@ -1,27 +1,22 @@
 """
 Outcome tracking module for NBA betting model.
-Resolves pending model/user bets and computes ROI/performance metrics.
+Resolves pending model/user bets.
 """
 import os
 import sys
-import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from config import EV_TRACKING_THRESHOLD, PROP_TO_STAT
+from config import PROP_TO_STAT
 from model.database import (
-    get_bet_history_for_chart,
     get_connection,
     get_game_result,
     get_pending_bets,
-    get_performance_by_ev_range,
-    get_performance_metrics,
-    get_recent_results,
     get_user_bets,
     resolve_bet,
     resolve_user_bet,
     save_game_result,
 )
-from model.utils import calculate_bet_profit, format_odds, normalize_player_name
+from model.utils import calculate_bet_profit, normalize_player_name
 
 
 def _clean_text(value):
@@ -241,104 +236,6 @@ def resolve_pending_bets():
 def resolve_user_pending_bets():
     """Resolve pending user-placed bets against completed games & player box scores."""
     return _resolve_pending_table(is_user=True)
-
-
-def calculate_roi(wins, losses, total_profit):
-    total_bets = wins + losses
-    return (total_profit / total_bets) * 100 if total_bets > 0 else 0
-
-
-def get_model_performance(ev_threshold=None, days=None):
-    ev_threshold = EV_TRACKING_THRESHOLD if ev_threshold is None else ev_threshold
-    metrics = get_performance_metrics(ev_threshold=ev_threshold)
-    if not metrics:
-        return {
-            "total_bets": 0, "wins": 0, "losses": 0, "win_rate": 0,
-            "roi": 0, "total_profit": 0, "avg_ev": 0, "ev_threshold": ev_threshold,
-        }
-    wins, losses, total_profit = metrics.get("wins", 0), metrics.get("losses", 0), metrics.get("total_profit", 0)
-    return {
-        "total_bets": wins + losses,
-        "wins": wins,
-        "losses": losses,
-        "win_rate": metrics.get("win_rate", 0),
-        "roi": calculate_roi(wins, losses, total_profit),
-        "total_profit": total_profit,
-        "avg_ev": metrics.get("avg_ev", 0),
-        "ev_threshold": ev_threshold,
-    }
-
-
-def get_performance_breakdown():
-    breakdown_df = get_performance_by_ev_range()
-    label_map = {"$0.10-$0.20": "$0.10-$0.20 EV", "$0.20-$0.50": "$0.20-$0.50 EV", "$0.50+": "$0.50+ EV"}
-    default_ranges = ["$0.10-$0.20 EV", "$0.20-$0.50 EV", "$0.50+ EV"]
-    by_label = {
-        lbl: {"label": lbl, "total_bets": 0, "wins": 0, "losses": 0, "win_rate": 0, "roi": 0, "total_profit": 0}
-        for lbl in default_ranges
-    }
-
-    for row in breakdown_df.to_dict("records"):
-        ev_range = row.get("ev_range", "")
-        label = label_map.get(ev_range, f"{ev_range} EV")
-        wins, losses = int(row.get("wins", 0) or 0), int(row.get("losses", 0) or 0)
-        by_label[label] = {
-            "label": label,
-            "total_bets": wins + losses,
-            "wins": wins,
-            "losses": losses,
-            "win_rate": float(row.get("win_rate", 0) or 0) * 100,
-            "roi": float(row.get("roi", 0) or 0),
-            "total_profit": float(row.get("total_profit", 0) or 0),
-        }
-
-    order = {lbl: i for i, lbl in enumerate(default_ranges)}
-    return sorted(by_label.values(), key=lambda x: order.get(x["label"], 99))
-
-
-def get_recent_bet_results(limit=20):
-    results_df = get_recent_results(limit=limit)
-    formatted = []
-    for r in results_df.to_dict("records"):
-        correct = bool(r.get("correct", False))
-        profit_loss = float(r.get("profit_loss", 0) or 0)
-        odds = float(r.get("odds", 0) or 0)
-        odds_str = format_odds(odds) if odds != 0 else "N/A"
-        team = r.get("team_or_player")
-        display = f"✅ {team} {odds_str} → WIN (+${profit_loss:.2f})" if correct else f"❌ {team} {odds_str} → LOSS (-$1.00)"
-        formatted.append({
-            "display": display,
-            "team_or_player": team,
-            "odds": odds,
-            "correct": correct,
-            "profit_loss": profit_loss,
-            "ev": r.get("expected_value", 0),
-            "resolved_at": r.get("resolved_at"),
-        })
-    return formatted
-
-
-def get_cumulative_profit_data(bet_type=None):
-    df = get_bet_history_for_chart(bet_type=bet_type)
-    if df.empty:
-        return pd.DataFrame(columns=["date", "cumulative_profit"])
-    df["resolved_at"] = pd.to_datetime(df["resolved_at"])
-    df["date"] = df["resolved_at"].dt.date
-    df["cumulative_profit"] = df["profit_loss"].cumsum()
-    chart = df.groupby("date", as_index=False).agg({"cumulative_profit": "last"})
-    chart["date"] = pd.to_datetime(chart["date"])
-    return chart.set_index("date")
-
-
-def sync_player_stats_from_api(days=3):
-    try:
-        from model.nba_data import fetch_recent_player_box_scores
-        from model.database import save_player_game_stats
-        box_df = fetch_recent_player_box_scores(days=days)
-        return save_player_game_stats(box_df) if not box_df.empty else 0
-    except Exception as e:
-        print(f"Error syncing player stats: {e}")
-        return 0
 
 
 def sync_game_results_from_api(games_df):

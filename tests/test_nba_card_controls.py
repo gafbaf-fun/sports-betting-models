@@ -1,11 +1,15 @@
 """Check the NBA scheduled CLI uses the same controls as the dashboard."""
 import io
+import sqlite3
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from dashboard.prefs import normalize_prefs
 from model import daily_card
+from model.nba_opportunities import _metric_row, archive_slate, calibration_report
 
 
 class ScheduledCardControls(unittest.TestCase):
@@ -42,7 +46,6 @@ class ScheduledCardControls(unittest.TestCase):
         build.assert_not_called()
 
     def test_archive_failure_preserves_card_and_returns_error(self):
-        from contextlib import redirect_stderr
         with patch.object(daily_card, "score_slate", return_value={"candidates": []}), \
              patch.object(daily_card, "assemble_card", return_value={"picks": []}), \
              patch.object(daily_card, "save_card") as save, \
@@ -63,7 +66,6 @@ class ScheduledCardControls(unittest.TestCase):
             self.assertEqual(daily_card.main(["--settle-opportunities", "--no-card"]), 1)
 
     def test_grading_failure_still_builds_card(self):
-        from contextlib import redirect_stderr
         with patch("model.nba_opportunities.settle_opportunities", side_effect=OSError("locked")), \
              patch.object(daily_card, "build_daily_card", return_value={}) as build, \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as warnings:
@@ -80,10 +82,6 @@ class ScheduledCardControls(unittest.TestCase):
 
 class ArchiveFilters(unittest.TestCase):
     def test_selected_scope_ignores_alternatives_and_repeated_prices(self):
-        from model.nba_opportunities import archive_slate, calibration_report
-        from tempfile import TemporaryDirectory
-        from pathlib import Path
-
         with TemporaryDirectory() as tmp:
             db = str(Path(tmp) / "history.db")
             pick = {"id": "A", "game_id": "g1", "selection": "A over 1.5",
@@ -103,10 +101,6 @@ class ArchiveFilters(unittest.TestCase):
             self.assertEqual(calibration_report(db, market="Points", scope="positive")[0]["count"], 1)
 
     def test_official_price_is_immutable_across_dashboard_refreshes(self):
-        from model.nba_opportunities import archive_slate, calibration_report
-        from tempfile import TemporaryDirectory
-        from pathlib import Path
-        import sqlite3
         with TemporaryDirectory() as tmp:
             db = str(Path(tmp) / "history.db")
             pick = dict(id="original", game_id="G", bet_type="moneyline",
@@ -138,7 +132,6 @@ class ArchiveFilters(unittest.TestCase):
             self.assertEqual(rows, [(115,)])
 
     def test_comparison_uses_identical_rows_for_market_and_estimate(self):
-        from model.nba_opportunities import _metric_row
         rows = [
             dict(actual_result="WIN", raw_model_prob=.75, model_prob=.625,
                  novig_market_prob=.50, profit_loss=1),
@@ -155,9 +148,6 @@ class ArchiveFilters(unittest.TestCase):
         self.assertEqual(report["flat_stake_roi"], 0)
 
     def test_dashboard_official_and_excluded_views(self):
-        from tempfile import TemporaryDirectory
-        from pathlib import Path
-        from model.nba_opportunities import archive_slate
         from streamlit.testing.v1 import AppTest
         with TemporaryDirectory() as tmp:
             db = str(Path(tmp) / "history.db")

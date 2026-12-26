@@ -19,7 +19,7 @@ import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import ABBREV_TO_TEAM, NBA_CURRENT_SEASON_YEAR
-from model.database import get_connection
+from model.database import _db_session
 from model.espn_sync import ESPN_BASE, _EASTERN, _fetch_json, normalize_team_abbrev
 from model.utils import american_to_implied_prob, normalize_player_name, parse_minutes
 
@@ -68,37 +68,28 @@ _SKIP_STATUSES = {"STATUS_FINAL", "STATUS_POSTPONED", "STATUS_CANCELED"}
 _ATHLETE_CACHE = {}
 
 
-def _get_json(url, timeout=None, retries=None):
-    return _fetch_json(
-        url,
-        timeout=REQUEST_TIMEOUT if timeout is None else timeout,
-        retries=REQUEST_RETRIES if retries is None else retries,
-    )
+def _get_json(url, retries=REQUEST_RETRIES):
+    return _fetch_json(url, timeout=REQUEST_TIMEOUT, retries=retries)
 
 
-def _try_get_json(url, timeout=None, retries=None):
+def _try_get_json(url):
     """Like `_get_json` but returns None (and says why) instead of raising."""
     try:
-        return _get_json(url, timeout=timeout, retries=retries)
+        return _get_json(url)
     except Exception as exc:
         print(f"  Warning: {exc}")
         return None
 
 
-def _fetch_many(urls, timeout=None, retries=None):
+def _fetch_many(urls):
     """Fetch URLs concurrently; results line up with `urls` (None on failure)."""
     urls = list(urls)
     if not urls:
         return []
 
-    def fetch(url):
-        return _try_get_json(url, timeout=timeout, retries=retries)
-
     with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(urls))) as executor:
-        return list(executor.map(fetch, urls))
+        return list(executor.map(_try_get_json, urls))
 
-
-# ===== Scoreboard =====
 
 def _today_eastern():
     return datetime.now(_EASTERN).date()
@@ -188,8 +179,6 @@ def _open_matchups(target_date, allow_next_day_fallback):
     return [m for m in matchups if m]
 
 
-# ===== Game odds =====
-
 def _parse_american(value):
     """Parse '+165' / '-198' / 'EVEN' into an int, or None if not a valid price."""
     if value is None:
@@ -276,8 +265,6 @@ def fetch_espn_nba_odds(target_date=None, allow_next_day_fallback=True):
     return pd.DataFrame(rows, columns=ODDS_COLUMNS), SOURCE_LABEL
 
 
-# ===== Injuries =====
-
 def _injury_comment(injury):
     comment = injury.get("shortComment") or injury.get("longComment")
     if comment:
@@ -342,8 +329,6 @@ def get_player_injury_status(player_name, injuries_by_team):
                 return {"team": team, **entry}
     return None
 
-
-# ===== Player props =====
 
 def _is_not_found(exc):
     """True when an ESPN request failed with HTTP 404 (prop pages 404 until posted)."""
@@ -588,14 +573,9 @@ def compute_local_team_stats(conn=None):
     """Current-season team stats from `game_results` and `player_game_stats`."""
     from model.balldontlie_data import calculate_team_stats_from_games  # pure; no API call
 
-    own = conn is None
-    conn = conn or get_connection()
-    try:
-        games = _read_season_table("game_results", conn)
-        box = _played_box_scores(conn)
-    finally:
-        if own:
-            conn.close()
+    with _db_session(conn) as c:
+        games = _read_season_table("game_results", c)
+        box = _played_box_scores(c)
 
     games = games.dropna(subset=["home_team", "away_team", "home_score", "away_score"])
     games = games.assign(
@@ -629,13 +609,8 @@ def compute_local_player_season_averages(conn=None):
     Current-season per-game player averages from `player_game_stats`, using the
     `player_season_averages` column names. Games without minutes are excluded.
     """
-    own = conn is None
-    conn = conn or get_connection()
-    try:
-        box = _played_box_scores(conn)
-    finally:
-        if own:
-            conn.close()
+    with _db_session(conn) as c:
+        box = _played_box_scores(c)
 
     columns = [
         "player_id", "player_name", "team_abbrev", "season", "games_played",

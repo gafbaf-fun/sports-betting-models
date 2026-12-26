@@ -6,8 +6,6 @@ from __future__ import annotations
 from datetime import datetime
 import os
 import sys
-import time
-from typing import Any, Dict, List, Optional
 
 import pandas as pd
 import pytz
@@ -16,7 +14,7 @@ import streamlit as st
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from config import DEFAULT_BOOKMAKER, EV_THRESHOLDS, PROP_TYPE_MAP, PROFITABLE_PROP_TYPES
-from dashboard.prefs import DEFAULT_PREFS, load_prefs, save_prefs
+from dashboard.prefs import load_prefs, save_prefs
 from dashboard import nfl_views, theme
 from dashboard.nba_opportunity_capture import (
     build_prop_slate,
@@ -70,10 +68,6 @@ def _money(value):
     """Signed dollars: +$1.23 / -$6.55."""
     value = float(value)
     return f"{'-' if value < 0 else '+'}${abs(value):,.2f}"
-
-
-def _stake_amount_label(value):
-    return f"${float(value or 0):,.2f}"
 
 
 def _on_set_balance():
@@ -356,8 +350,15 @@ def _render_recommended_column(title, tag_html, caption, df, bet_type, key_prefi
                 })
 
 
-def _render_kpi_row(perf):
-    c1, c2, c3, c4 = st.columns(4)
+def _render_sources(citations):
+    if citations:
+        with st.expander(f"Sources ({len(citations)})"):
+            for c in citations:
+                st.markdown(_citation_md(c))
+
+
+def _render_kpi_row(perf, cols=None):
+    c1, c2, c3, c4 = cols or st.columns(4)
     c1.metric("Total Bets", perf["total_bets"])
     c2.metric("Win Rate", f"{perf.get('win_rate', 0):.1f}%")
     roi = perf.get("roi", 0)
@@ -369,11 +370,7 @@ def _render_profit_chart(df, empty_msg):
     if df.empty:
         st.info(empty_msg)
     else:
-        x = "bet" if "bet" in df.columns else None
-        if x is None:
-            df = df.reset_index().rename(columns={"index": "bet"})
-            x = "bet"
-        theme.profit_chart(df, x, "cumulative_profit", "Q", "Bet #")
+        theme.profit_chart(df, "bet", "cumulative_profit", "Q", "Bet #")
 
 
 def _compute_team_predictions(team_stats, odds_df):
@@ -503,10 +500,7 @@ def _capture_detail_slate(slate):
     if not forced_db and _is_streamlit_apptest():
         return None
     fingerprint = slate_fingerprint(slate)
-    seen = st.session_state.get("nba_detail_archive_seen")
-    if not isinstance(seen, set):
-        seen = set(seen or ())
-        st.session_state["nba_detail_archive_seen"] = seen
+    seen = st.session_state.setdefault("nba_detail_archive_seen", set())
     if fingerprint in seen:
         return None
     try:
@@ -515,7 +509,6 @@ def _capture_detail_slate(slate):
         st.warning(f"NBA forecasts could not be archived. {exc}")
         return None
     seen.add(fingerprint)
-    st.session_state["nba_detail_archive_seen"] = seen
     return result
 
 
@@ -633,7 +626,6 @@ def _render_account_card():
     return bal
 
 
-# ===== Page: Top +EV Card =====
 def page_card():
     if _get_active_sport() == "nfl":
         return nfl_views.render_nfl_card_page(_render_account_card)
@@ -664,14 +656,9 @@ def page_card():
         "card_sizing_method": ("sizing_method", lambda v: v if v in ("growth", "equal") else "growth"),
         "card_whole_dollars": ("whole_dollars", lambda v: bool(v)),
     }
-    _defaults = DEFAULT_PREFS
     for _key, (_pref, _coerce) in _card_widget_prefs.items():
         if _key not in st.session_state:
-            _raw = st.session_state["prefs"].get(_pref, _defaults.get(_pref))
-            try:
-                st.session_state[_key] = _coerce(_raw)
-            except (TypeError, ValueError):
-                st.session_state[_key] = _coerce(_defaults.get(_pref))
+            st.session_state[_key] = _coerce(st.session_state["prefs"][_pref])
 
     # Controls (each in its own compact card)
     c1, c2, c3, c4 = st.columns(4, gap="small")
@@ -721,7 +708,6 @@ def page_card():
     with teams_col:
         max_teams = st.slider("Maximum team bets", 0, 8, key="card_max_teams")
     st.caption("The card may have fewer picks when limits apply. The NBA daily job uses these limits and the parlay toggle.")
-    # Persist prefs when changed
     new_prefs = {
         "bankroll": int(bankroll_val),
         "n_picks": int(n_picks_val),
@@ -771,7 +757,6 @@ def page_card():
                     generated = datetime.fromisoformat(saved["generated_at"].replace("Z", "+00:00"))
                     if generated.timestamp() >= max(revision) / 1e9:
                         return saved, "saved"
-            # Score fresh
             scored = score_slate(include_threes=include_threes_flag)
             # Only persist the DK-mode slate (include_threes False). The 3 PM job writes
             # this file; rescores with 3-pointers included must not overwrite it.
@@ -916,7 +901,7 @@ def page_card():
         method_used = sz.get("method_used") or sz.get("method") or "equal"
         method_names = {"growth": "Growth-optimal", "equal": "Equal payout"}
         if len(sz.get("legs") or []) == 1:
-            section(f"Sizing — {_stake_amount_label(sz.get('singles_budget', 0))} on 1 pick "
+            section(f"Sizing — ${float(sz.get('singles_budget') or 0):,.2f} on 1 pick "
                     f"(of your ${float(bankroll_val):.2f} bankroll)")
         elif not sz.get("parlay_stake"):
             section(f"Sizing — ${sz.get('singles_budget',0):.2f} singles")
@@ -934,36 +919,14 @@ def page_card():
 
         size_rows = []
         for leg in sz.get("legs") or []:
-            f1 = leg.get("min_decimal_odds")
-            f1s = f"{f1:.2f}x" if f1 else "—"
-            f2 = leg.get("min_decimal_odds_goal")
-            # min_decimal_odds_goal can be None or 1.01 meaning any
-            if f2 == 1.01:
-                f2s = "any"
-            elif f2:
-                f2s = f"{f2:.2f}x"
-            else:
-                f2s = "—"
-            # show higher of min_decimal_odds and min_decimal_odds_goal conceptually? The spec says:
-            # "Don't take below" = the higher of min_decimal_odds and min_decimal_odds_goal
-            try:
-                f1n = float(f1) if f1 is not None else None
-            except Exception:
-                f1n = None
-            try:
-                f2n = float(f2) if f2 is not None and f2 != 1.01 else (1.01 if f2 == 1.01 else None)
-            except Exception:
-                f2n = None
-            if f1n is not None and f2n is not None:
-                dont_take = f"{max(f1n,f2n):.2f}x"
-            elif f1n is not None:
-                dont_take = f"{f1n:.2f}x"
-            elif f2 == 1.01:
+            # "Don't take below" is the higher of the EV floor and the goal floor;
+            # a 1.01 goal floor with no EV floor means any price works.
+            ev_floor, goal_floor = leg.get("min_decimal_odds"), leg.get("min_decimal_odds_goal")
+            floors = [f for f in (ev_floor, goal_floor) if f is not None]
+            if ev_floor is None and goal_floor == 1.01:
                 dont_take = "any"
-            elif f2n is not None:
-                dont_take = f"{f2n:.2f}x"
             else:
-                dont_take = "—"
+                dont_take = f"{max(floors):.2f}x" if floors else "—"
 
             size_rows.append({
                 "Pick": leg.get("selection"),
@@ -1056,9 +1019,7 @@ def page_card():
             else:
                 st.warning(f"No winner-count guarantee at these prices (tried {tried}). Check the outcome table before betting.")
 
-        # Outcome metrics
         section("Outcome metrics (by number of winners)")
-        summary = sz.get("outcome_summary") or []
         if summary:
             srows, _tints = [], []
             for row in summary:
@@ -1092,7 +1053,6 @@ def page_card():
         if sz.get("expected_net_blended") is not None:
             st.caption(f"Blended expected net: {_money(sz.get('expected_net_blended'))}")
 
-        # Comparison
         eq = sz.get("equal_payout_comparison") or {}
         if eq.get("stakes"):
             with st.expander("Growth-optimal vs equal payout"):
@@ -1118,7 +1078,6 @@ def page_card():
                 st.dataframe(pd.DataFrame(cmp_rows), hide_index=True, width="stretch")
                 st.caption("Blended = halfway between the model's probability and the market's no-vig probability.")
 
-        # Log bets
         n_bets = len(picks) + (1 if (par.get("stake") or 0) > 0 and len(picks) >= 2 else 0)
         if st.button(f"Log all bets ({n_bets} entries)", type="primary", key="log_all_bets_btn"):
             try:
@@ -1131,18 +1090,12 @@ def page_card():
                 st.error(f"Could not log bets: {e}")
 
 
-# ===== Page: Team Bets =====
 def page_team_bets():
     if _get_active_sport() == "nfl":
         return nfl_views.render_nfl_team_bets_page(show_bet_dialog)
-    from model.predictor import predict_game, predict_spread
 
     with st.spinner("Loading team data..."):
-        try:
-            team_stats, odds_df, remaining = load_team_data()
-        except Exception as e:
-            st.error(f"Error loading data: {e}")
-            return
+        team_stats, odds_df, remaining = load_team_data()
 
     if odds_df.empty:
         st.warning("No games available right now. Check back closer to game time.")
@@ -1227,7 +1180,6 @@ def page_team_bets():
             )
 
 
-# ===== Page: Player Props =====
 def page_player_props():
     if _get_active_sport() == "nfl":
         return nfl_views.render_nfl_player_props_page(show_bet_dialog, _render_account_card)
@@ -1563,7 +1515,6 @@ def page_player_props():
                 st.caption("Review: " + "; ".join(p.get("review_reasons") or []))
 
 
-# ===== Page: Performance =====
 def page_performance():
     section(
         "Model Performance",
@@ -1625,12 +1576,7 @@ def page_performance():
 
     def _pending_prob(bet):
         prob = bet.get("model_prob")
-        if prob is None:
-            return "—"
-        try:
-            return f"{float(prob):.1%}"
-        except (TypeError, ValueError):
-            return "—"
+        return "—" if prob is None else f"{prob:.1%}"
 
     col_pend, col_settled = st.columns([2, 3], gap="medium")
     if perf["pending"]:
@@ -1663,7 +1609,6 @@ def page_performance():
         nfl_views.render_nfl_model_accuracy_section()
 
 
-# ===== Page: My Bets =====
 def page_my_bets():
     from model import account as account_mod
 
@@ -1713,7 +1658,6 @@ def page_my_bets():
             "total_staked": 0, "total_profit": 0, "roi": 0, "pending_count": 0, "pending_stake": 0,
         }
 
-    # Show account balance KPI
     acct_state = account_mod.load_account()
     bal = acct_state.get("balance")
     bal_str = "Unreadable" if acct_state.get("corrupt") else (
@@ -1721,11 +1665,7 @@ def page_my_bets():
     c0, c1, c2, c3, c4 = st.columns(5)
     with c0, st.container(key="kpi_balance"):
         st.metric("Account balance", bal_str)
-    c1.metric("Total Bets", perf["total_bets"])
-    c2.metric("Win Rate", f"{perf.get('win_rate', 0):.1f}%")
-    roi = perf.get("roi", 0)
-    c3.metric("ROI", f"{roi:+.1f}%", delta=f"{roi:.1f}%" if roi != 0 else None)
-    c4.metric("Total Profit", _money(perf.get("total_profit", 0) or 0))
+    _render_kpi_row(perf, (c1, c2, c3, c4))
 
     def _line_in_label(label, line):
         try:
@@ -1830,7 +1770,6 @@ def page_my_bets():
             st.info("No bet history available.")
 
 
-# ===== Page: AI Analyst =====
 def page_ai_analyst():
     if _get_active_sport() == "nfl":
         return nfl_views.render_nfl_ai_analyst_page(_citation_md)
@@ -1852,11 +1791,7 @@ def page_ai_analyst():
         return
 
     # Only show search toggle if internal status says supports_search (no vendor/model names)
-    try:
-        internal = get_analyst_status()
-        supports_search = bool(internal.get("supports_search"))
-    except Exception:
-        supports_search = False
+    supports_search = get_analyst_status()["supports_search"]
 
     use_search = False
     if supports_search:
@@ -1864,10 +1799,7 @@ def page_ai_analyst():
     else:
         st.caption("Live ESPN injury reports are injected into scouting and briefing automatically.")
 
-    try:
-        injuries_by_team = load_slate_injuries()
-    except Exception:
-        injuries_by_team = {}
+    injuries_by_team = load_slate_injuries()
 
     all_preds, ev_bets, spread_ev_bets = [], [], []
     try:
@@ -1910,11 +1842,7 @@ def page_ai_analyst():
         if st.session_state.get("ai_scout_result") and st.session_state.get("ai_scout_key") == f"{away_team}@{home_team}":
             res = st.session_state["ai_scout_result"]
             st.markdown(res.get("text", ""))
-            cites = res.get("citations") or []
-            if cites:
-                with st.expander(f"Sources ({len(cites)})"):
-                    for c in cites:
-                        st.markdown(_citation_md(c))
+            _render_sources(res.get("citations"))
 
     with col_brief, ui_card("gdcard_ai_brief"):
         section("Tonight's +EV Slate Briefing")
@@ -1939,11 +1867,7 @@ def page_ai_analyst():
         if st.session_state.get("ai_briefing_result"):
             res = st.session_state["ai_briefing_result"]
             st.markdown(res.get("text", ""))
-            cites = res.get("citations") or []
-            if cites:
-                with st.expander(f"Sources ({len(cites)})"):
-                    for c in cites:
-                        st.markdown(_citation_md(c))
+            _render_sources(res.get("citations"))
 
     with ui_card("gdcard_ai_chat"):
         hdr_col, clr_col = st.columns([4, 1], vertical_alignment="center")
@@ -1963,10 +1887,7 @@ def page_ai_analyst():
         for msg in st.session_state["ai_chat_history"]:
             with chat_box, st.chat_message(msg["role"]):
                 st.markdown(msg.get("content", ""))
-                if msg.get("citations"):
-                    with st.expander(f"Sources ({len(msg['citations'])})"):
-                        for c in msg["citations"]:
-                            st.markdown(_citation_md(c))
+                _render_sources(msg.get("citations"))
 
         if prompt := st.chat_input("Ask about tonight's injuries, a player prop, or bankroll strategy..."):
             st.session_state["ai_chat_history"].append({"role": "user", "content": prompt})
@@ -1990,10 +1911,7 @@ def page_ai_analyst():
                         )
                         st.markdown(res.get("text", ""))
                         cites = res.get("citations") or []
-                        if cites:
-                            with st.expander(f"Sources ({len(cites)})"):
-                                for c in cites:
-                                    st.markdown(_citation_md(c))
+                        _render_sources(cites)
                         st.session_state["ai_interaction_id"] = res.get("interaction_id")
                         st.session_state["ai_chat_history"].append({
                             "role": "assistant",
@@ -2028,7 +1946,6 @@ def main():
     # Sync before the widget so programmatic sport changes and radio clicks agree.
     st.session_state["sport_switcher"] = st.session_state["sport"]
 
-    # Header + sport switcher + refresh
     col_title, col_sport, col_refresh = st.columns([4.2, 1.4, 0.9], vertical_alignment="center")
     with col_title:
         theme.header(
@@ -2055,13 +1972,6 @@ def main():
             st.cache_data.clear()
             st.rerun()
 
-    # Init prefs in session
-    if "prefs" not in st.session_state:
-        st.session_state["prefs"] = load_prefs()
-    if "card_refresh_tick" not in st.session_state:
-        st.session_state["card_refresh_tick"] = 0
-
-    # Multipage nav
     pages = [
         st.Page(page_card, title="Top +EV Card", default=True),
         st.Page(page_team_bets, title="Team Bets"),

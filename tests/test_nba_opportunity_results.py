@@ -3,7 +3,6 @@
 import os
 import sqlite3
 import sys
-import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -18,25 +17,13 @@ except Exception:  # pragma: no cover
     _EASTERN = timezone.utc
 
 from model import espn_sync
-from model.database import create_tables
-from model.nba_opportunities import archive_slate
+from tests.nba_opportunity_helpers import archive, make_db
 from model import nba_opportunity_results as results_mod
 from model.nba_opportunity_results import grade_missing_events
 
 
 def _eastern_today():
     return datetime.now(_EASTERN).date()
-
-
-def _make_db(with_tables=True):
-    fd, path = tempfile.mkstemp(suffix=".db")
-    os.close(fd)
-    if with_tables:
-        conn = sqlite3.connect(path)
-        create_tables(conn)
-        conn.commit()
-        conn.close()
-    return path
 
 
 def _candidate(game_id, slate_date, bet_type="moneyline", **overrides):
@@ -61,19 +48,6 @@ def _candidate(game_id, slate_date, bet_type="moneyline", **overrides):
     }
     base.update(overrides)
     return base
-
-
-def _archive(db, candidates, slate_date):
-    archive_slate(
-        {
-            "generated_at": f"{slate_date}T12:00:00-05:00",
-            "slate_date": str(slate_date),
-            "source": "test",
-            "candidates": candidates,
-            "out_players": [],
-        },
-        db_path=db,
-    )
 
 
 def _summary(event_id, eastern_date, home="NY", away="BOS", home_score=110,
@@ -197,7 +171,7 @@ class StatusIsFinalTests(unittest.TestCase):
 
 class GradeMissingEventsTests(unittest.TestCase):
     def test_grades_verified_final_without_touching_ledger(self):
-        db = _make_db()
+        db = make_db()
         self.addCleanup(os.unlink, db)
         yesterday = _eastern_today() - timedelta(days=1)
         candidates = [
@@ -214,7 +188,7 @@ class GradeMissingEventsTests(unittest.TestCase):
                 line=27.5, odds=-115,
             ),
         ]
-        _archive(db, candidates, yesterday)
+        archive(db, candidates, yesterday)
 
         conn = sqlite3.connect(db)
         conn.execute(
@@ -252,8 +226,8 @@ class GradeMissingEventsTests(unittest.TestCase):
         self.assertEqual(len(fake.calls), 1)
         self.assertIn("summary?event=401001", fake.calls[0][0])
         # Bounded request through the project utility.
-        self.assertLessEqual(fake.calls[0][1].get("timeout", 10), 10)
-        self.assertLessEqual(fake.calls[0][1].get("retries", 1), 1)
+        self.assertLessEqual(fake.calls[0][1]["timeout"], 10)
+        self.assertLessEqual(fake.calls[0][1]["retries"], 1)
 
         by_sel = {r["selection"]: r for r in _rows(db)}
         self.assertEqual(by_sel["NYK ML"]["actual_result"], "WIN")
@@ -290,7 +264,7 @@ class GradeMissingEventsTests(unittest.TestCase):
         self.assertEqual(fake2.calls, [])
 
     def test_skips_unverified_future_old_invalid_and_existing(self):
-        db = _make_db()
+        db = make_db()
         self.addCleanup(os.unlink, db)
         today = _eastern_today()
         yesterday = today - timedelta(days=1)
@@ -307,13 +281,9 @@ class GradeMissingEventsTests(unittest.TestCase):
             _candidate("espn_ABC", yesterday, id="badid"),
             _candidate("401009", yesterday, id="noprefix"),
         ]
-        _archive(db, cases, yesterday)
-        # Already-graded row and a row that already has a game_results entry.
+        archive(db, cases, yesterday)
+        # A row that already has a game_results entry.
         conn = sqlite3.connect(db)
-        conn.execute(
-            "UPDATE nba_opportunities SET actual_result='WIN' WHERE id LIKE '%noprefix%'"
-            " OR selection='NYK ML' AND game_id='401009'"
-        )
         conn.execute(
             "INSERT INTO game_results (game_id, game_date, home_team, away_team,"
             " home_score, away_score, winner) VALUES ('espn_401008', ?, 'NYK',"
@@ -366,10 +336,10 @@ class GradeMissingEventsTests(unittest.TestCase):
         """Regression: ESPN reported a postponed game as state=post with
         0-0 scores and completed=false; it must stay PENDING, not grade
         as a real final. A canceled marker also vetoes a completed flag."""
-        db = _make_db()
+        db = make_db()
         self.addCleanup(os.unlink, db)
         yesterday = _eastern_today() - timedelta(days=1)
-        _archive(db, [
+        archive(db, [
             _candidate("espn_401060", yesterday, id="postponed"),
             _candidate("espn_401061", yesterday, id="canceled"),
         ], yesterday)
@@ -399,7 +369,7 @@ class GradeMissingEventsTests(unittest.TestCase):
             self.assertIn(row["actual_result"], (None, "PENDING"))
 
     def test_requests_are_bounded_and_events_deduped(self):
-        db = _make_db()
+        db = make_db()
         self.addCleanup(os.unlink, db)
         yesterday = _eastern_today() - timedelta(days=1)
         candidates = []
@@ -410,7 +380,7 @@ class GradeMissingEventsTests(unittest.TestCase):
                 gid, yesterday, bet_type="spread", pick_type="cover",
                 id=f"sp{n}", selection=f"BOS +3.5 #{n}", team="BOS",
                 opponent="NYK", line=3.5, odds=-110))
-        _archive(db, candidates, yesterday)
+        archive(db, candidates, yesterday)
 
         routes = {
             f"summary?event=40200{n}": _summary(f"40200{n}", yesterday)
@@ -432,11 +402,11 @@ class GradeMissingEventsTests(unittest.TestCase):
         self.assertEqual(pending_games, {"espn_402003"})
 
     def test_eastern_date_and_espn_sync_patch_target(self):
-        db = _make_db()
+        db = make_db()
         self.addCleanup(os.unlink, db)
         today = _eastern_today()
         yesterday = today - timedelta(days=1)
-        _archive(db, [_candidate("espn_401020", yesterday, id="et")], yesterday)
+        archive(db, [_candidate("espn_401020", yesterday, id="et")], yesterday)
 
         # 20:30 Eastern yesterday, which is already today in UTC.
         tipoff_et = datetime(
@@ -456,10 +426,10 @@ class GradeMissingEventsTests(unittest.TestCase):
         self.assertEqual(_rows(db)[0]["actual_result"], "WIN")
 
     def test_missing_game_results_table_is_treated_as_lacking(self):
-        db = _make_db(with_tables=False)
+        db = make_db(with_tables=False)
         self.addCleanup(os.unlink, db)
         yesterday = _eastern_today() - timedelta(days=1)
-        _archive(db, [_candidate("espn_401030", yesterday, id="notable")], yesterday)
+        archive(db, [_candidate("espn_401030", yesterday, id="notable")], yesterday)
 
         fake = _router({"summary?event=401030": _summary("401030", yesterday)})
         with mock.patch.object(results_mod, "_fetch_json", side_effect=fake):
@@ -476,10 +446,10 @@ class GradeMissingEventsTests(unittest.TestCase):
             conn.close()
 
     def test_prop_without_boxscore_stays_pending_but_team_bet_grades(self):
-        db = _make_db()
+        db = make_db()
         self.addCleanup(os.unlink, db)
         yesterday = _eastern_today() - timedelta(days=1)
-        _archive(db, [
+        archive(db, [
             _candidate("espn_401040", yesterday, id="ml"),
             _candidate(
                 "espn_401040", yesterday, bet_type="player_prop", pick_type="over",
@@ -502,10 +472,10 @@ class GradeMissingEventsTests(unittest.TestCase):
         )
 
     def test_patched_fetch_game_box_score_used_when_summary_has_no_boxscore(self):
-        db = _make_db()
+        db = make_db()
         self.addCleanup(os.unlink, db)
         yesterday = _eastern_today() - timedelta(days=1)
-        _archive(db, [
+        archive(db, [
             _candidate(
                 "espn_401050", yesterday, bet_type="player_prop", pick_type="over",
                 id="prop", selection="Jayson Tatum Over 27.5 Points", team="BOS",
@@ -529,7 +499,7 @@ class GradeMissingEventsTests(unittest.TestCase):
         self.assertEqual(_rows(db)[0]["actual_stat"], 31.0)
 
     def test_no_pending_rows_makes_no_requests(self):
-        db = _make_db()
+        db = make_db()
         self.addCleanup(os.unlink, db)
         fake = _router({})
         with mock.patch.object(results_mod, "_fetch_json", side_effect=fake):

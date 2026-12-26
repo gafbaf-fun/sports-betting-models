@@ -5,7 +5,7 @@ Uses strictly date-aligned point-in-time features from `model.feature_store`,
 chronological Date-Grouped Walk-Forward CV (scaling inside each fold),
 regularized ensembles, out-of-fold temporal probability calibration,
 two-stage minutes + player prop regression, and calibrated Over/Under
-predictive distributions (heteroscedastic Normal + Negative Binomial).
+predictive distributions (Negative Binomial).
 """
 from datetime import datetime
 import os
@@ -17,7 +17,7 @@ from scipy import stats as scipy_stats
 from scipy.optimize import minimize, nnls
 from scipy.special import expit, logit
 from sklearn.ensemble import HistGradientBoostingRegressor
-from sklearn.linear_model import HuberRegressor, LogisticRegression, Ridge
+from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import (
     accuracy_score,
     brier_score_loss,
@@ -30,7 +30,7 @@ from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier, XGBRegressor
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from config import PROP_TO_STAT
+from model.nfl.model_trainer import expected_calibration_error
 
 # Orthogonalized high-signal team features (reduces collinearity and variance)
 TEAM_CORE_FEATURES = [
@@ -103,21 +103,17 @@ def date_grouped_walk_forward_splits(game_dates, n_splits=5, min_train_frac=0.25
     return splits
 
 
-def expected_calibration_error(y_true, y_prob, n_bins=8):
-    """Compute weighted Expected Calibration Error (ECE)."""
-    y_true = np.asarray(y_true, dtype=float)
-    y_prob = np.asarray(y_prob, dtype=float)
-    bins = np.linspace(0.0, 1.0, n_bins + 1)
-    ece = 0.0
-    n = len(y_true)
-    if n == 0:
-        return 0.0
-    for i in range(n_bins):
-        mask = (y_prob >= bins[i]) & (y_prob < bins[i + 1] if i < n_bins - 1 else y_prob <= bins[i + 1])
-        cnt = int(mask.sum())
-        if cnt > 0:
-            ece += (cnt / n) * abs(float(y_true[mask].mean()) - float(y_prob[mask].mean()))
-    return float(ece)
+def _minimize_on_simplex(obj, k):
+    res = minimize(
+        obj,
+        x0=np.ones(k) / k,
+        bounds=[(0.0, 1.0)] * k,
+        constraints={"type": "eq", "fun": lambda w: np.sum(w) - 1.0},
+        method="SLSQP",
+    )
+    w = res.x if res.success else (np.ones(k) / k)
+    w = np.clip(w, 0.0, 1.0)
+    return w / w.sum()
 
 
 def _optimize_simplex_weights_logloss(prob_matrix, y_true):
@@ -129,16 +125,7 @@ def _optimize_simplex_weights_logloss(prob_matrix, y_true):
         p = np.clip(P @ w, 1e-5, 1.0 - 1e-5)
         return float(log_loss(y_true, p))
 
-    res = minimize(
-        obj,
-        x0=np.ones(k) / k,
-        bounds=[(0.0, 1.0)] * k,
-        constraints={"type": "eq", "fun": lambda w: np.sum(w) - 1.0},
-        method="SLSQP",
-    )
-    w = res.x if res.success else (np.ones(k) / k)
-    w = np.clip(w, 0.0, 1.0)
-    return w / w.sum()
+    return _minimize_on_simplex(obj, k)
 
 
 def _optimize_simplex_weights_rmse(pred_matrix, y_true):
@@ -149,16 +136,7 @@ def _optimize_simplex_weights_rmse(pred_matrix, y_true):
         diff = y_true - (pred_matrix @ w)
         return float(np.sqrt(np.mean(diff ** 2)))
 
-    res = minimize(
-        obj,
-        x0=np.ones(k) / k,
-        bounds=[(0.0, 1.0)] * k,
-        constraints={"type": "eq", "fun": lambda w: np.sum(w) - 1.0},
-        method="SLSQP",
-    )
-    w = res.x if res.success else (np.ones(k) / k)
-    w = np.clip(w, 0.0, 1.0)
-    return w / w.sum()
+    return _minimize_on_simplex(obj, k)
 
 
 def _fit_dispersion_model(y_true, y_pred, player_var):
@@ -177,7 +155,6 @@ def _fit_dispersion_model(y_true, y_pred, player_var):
         coefs = np.array([float(np.mean(sq_err)), 0.0, 0.0, 0.0])
     return {
         "coefs": coefs.tolist(),
-        "oof_resid_std": float(np.sqrt(np.mean(sq_err))),
     }
 
 
@@ -214,15 +191,6 @@ def _negbin_over_under_probs(mu, var, line):
     tot = p_over + p_under
     if tot > 0 and abs(line - round(line)) < 1e-6:
         p_over, p_under = p_over / tot, p_under / tot
-    return float(np.clip(p_over, 0.02, 0.98)), float(np.clip(p_under, 0.02, 0.98))
-
-
-def _normal_over_under_probs(mu, std, line):
-    """Normal Over / Under probabilities with calibrated std."""
-    std = max(float(std), 0.5)
-    z = (float(line) - float(mu)) / std
-    p_over = float(1.0 - scipy_stats.norm.cdf(z))
-    p_under = float(scipy_stats.norm.cdf(z))
     return float(np.clip(p_over, 0.02, 0.98)), float(np.clip(p_under, 0.02, 0.98))
 
 
@@ -270,8 +238,6 @@ class TeamBetModelTrainer:
         self._oof_winner_state = None
 
         # Backward-compatible attributes
-        self.winner_model = None
-        self.margin_model = None
         self.scaler = StandardScaler()
 
         # Walk-forward metrics
@@ -301,10 +267,6 @@ class TeamBetModelTrainer:
     def _make_ridge(self, alpha=None):
         a = alpha if alpha is not None else self.margin_ridge_alpha
         return Pipeline([("sc", StandardScaler()), ("ridge", Ridge(alpha=a))])
-
-    def _make_huber(self, alpha=None):
-        a = alpha if alpha is not None else self.margin_huber_alpha
-        return Pipeline([("sc", StandardScaler()), ("huber", HuberRegressor(alpha=a, max_iter=500))])
 
     def prepare_training_data(self, games_df, box_scores_df=None, min_team_games=5):
         """Build strictly chronological point-in-time team dataset via feature_store."""
@@ -423,15 +385,13 @@ class TeamBetModelTrainer:
         print(f"  Tuned Margin: Ridge_Winsorized alpha={best_ra} (RMSE={best_r_rmse:.3f})")
         return X, y_w, y_m, meta
 
-    def train_winner_model(self, X, y, game_dates=None, n_splits=5):
+    def train_winner_model(self, X, y, game_dates, n_splits=5):
         """Train winner ensemble using strictly chronological walk-forward CV + OOF logit calibration."""
         print("Training team winner ensemble (chronological walk-forward CV)...")
         self.feature_columns = X.columns.tolist()
         self.core_features = self._select_core(X)
         core = self.core_features
 
-        if game_dates is None:
-            game_dates = np.arange(len(X)).astype(str)
         splits = date_grouped_walk_forward_splits(game_dates, n_splits=n_splits)
 
         oof_lr, oof_xgb, oof_elo, oof_y = [], [], [], []
@@ -512,7 +472,6 @@ class TeamBetModelTrainer:
         bm_all = logit(np.clip(X["elo_win_prob"].to_numpy(), 0.02, 0.98))
         self.winner_lr = self._make_lr().fit(X[core], y)
         self.winner_xgb = self._make_xgb_cls().fit(X[core], y, base_margin=bm_all)
-        self.winner_model = self.winner_xgb
         self.scaler.fit(X[core])
 
         # Feature importance from standardized LR coefficients + XGB importances
@@ -530,12 +489,10 @@ class TeamBetModelTrainer:
         for feat, imp in self.feature_importance[:5]:
             print(f"    {feat}: {imp:.3f}")
 
-    def train_margin_model(self, X, y_margin, game_dates=None, n_splits=5):
+    def train_margin_model(self, X, y_margin, game_dates, n_splits=5):
         """Train margin ensemble (Ridge + Elo margin) and honestly score nested OOF margin & winner blend."""
         print("Training team margin ensemble (chronological walk-forward CV)...")
         core = self.core_features or self._select_core(X)
-        if game_dates is None:
-            game_dates = np.arange(len(X)).astype(str)
         splits = date_grouped_walk_forward_splits(game_dates, n_splits=n_splits)
 
         oof_r, oof_elo, oof_y = [], [], []
@@ -617,7 +574,6 @@ class TeamBetModelTrainer:
         y_win_all = np.clip(y_margin, -MARGIN_WINSORIZE_CAP, MARGIN_WINSORIZE_CAP)
         self.margin_ridge = self._make_ridge().fit(X[core], y_win_all)
         self.margin_huber = self.margin_ridge
-        self.margin_model = self.margin_ridge
         self.is_trained = True
 
     def _predict_winner_from_features(self, features_dict):
@@ -781,25 +737,19 @@ class TeamBetModelTrainer:
             if isinstance(wb, dict) and wb.get("version") == 2:
                 self.winner_lr = wb["winner_lr"]
                 self.winner_xgb = wb["winner_xgb"]
-                self.winner_model = self.winner_xgb
                 self.winner_weights = np.asarray(wb["winner_weights"], dtype=float)
                 self.core_features = wb["core_features"]
                 self.feature_params = wb.get("feature_params", self.feature_params)
                 self.winner_lr_params = wb.get("winner_lr_params", self.winner_lr_params)
                 self.winner_xgb_params = wb.get("winner_xgb_params", self.winner_xgb_params)
-            else:
-                self.winner_model = wb
 
             if isinstance(mb, dict) and mb.get("version") == 2:
                 self.margin_ridge = mb["margin_ridge"]
                 self.margin_huber = mb["margin_huber"]
-                self.margin_model = self.margin_ridge
                 self.margin_weights = np.asarray(mb["margin_weights"], dtype=float)
                 self.margin_scale = float(mb.get("margin_scale", 1.0))
                 self.margin_intercept = float(mb.get("margin_intercept", 0.0))
                 self.margin_residual_std = float(mb.get("margin_residual_std", 15.0))
-            else:
-                self.margin_model = mb
 
             self.cv_accuracy = float(meta.get("cv_accuracy", 0.0))
             self.cv_brier = float(meta.get("cv_brier", 0.0))
@@ -833,8 +783,6 @@ class PlayerPropModelTrainer:
     """
 
     PROP_TYPES = ["Points", "Rebounds", "Assists", "3-Pointers"]
-    STAT_MAP = {k: PROP_TO_STAT[k] for k in PROP_TYPES}
-    COUNT_PROPS = {"Points", "Rebounds", "Assists", "3-Pointers"}
 
     def __init__(self, model_dir="data/models"):
         self.model_dir = model_dir
@@ -847,8 +795,6 @@ class PlayerPropModelTrainer:
         self.models = {}            # prop_type -> bundle dict
         self.scalers = {}           # backward compatibility
         self.feature_columns = {}
-        self.dispersion_models = {} # prop_type -> variance coefs
-        self.prob_calibrators = {}  # prop_type -> Platt calibrator on OOF synthetic lines
         self.cv_scores = {}         # prop_type -> OOF MAE
         self.cv_rmse = {}           # prop_type -> OOF RMSE
         self.cv_ou_brier = {}       # prop_type -> OOF Over/Under Brier Score
@@ -961,12 +907,7 @@ class PlayerPropModelTrainer:
                 line = base_line + off
                 if line <= 0.0:
                     continue
-                if abs(line - round(line)) < 1e-6 and y_act == line:
-                    continue
-                if prop_type in self.COUNT_PROPS:
-                    p_over, _ = _negbin_over_under_probs(mu, var, line)
-                else:
-                    p_over, _ = _normal_over_under_probs(mu, np.sqrt(var), line)
+                p_over, _ = _negbin_over_under_probs(mu, var, line)
                 raw_probs.append(p_over)
                 outcomes.append(1 if y_act > line else 0)
                 line_folds.append(f_id)
@@ -1083,7 +1024,6 @@ class PlayerPropModelTrainer:
 
         for tr, te in splits:
             mr, mx, m_cols = self._fit_minutes_pair(X.iloc[tr], y_min[tr])
-            # Fit minutes blend weight on fold
             pm_tr = self._predict_minutes_pair(mr, mx, m_cols, X.iloc[tr])
             pm_te = self._predict_minutes_pair(mr, mx, m_cols, X.iloc[te])
             oof_min_p.append(pm_te)
@@ -1154,8 +1094,6 @@ class PlayerPropModelTrainer:
         self.cv_scores[prop_type] = mae
         self.cv_rmse[prop_type] = rmse
         self.cv_ou_brier[prop_type] = ou_brier
-        self.dispersion_models[prop_type] = disp
-        self.prob_calibrators[prop_type] = ou_cal
 
         print(
             f"  Weights [Ridge, XGB, HGB]: {np.round(weights, 3).tolist()} | "
@@ -1262,10 +1200,7 @@ class PlayerPropModelTrainer:
 
         mu = pred["predicted_value"]
         var = pred["variance"]
-        if prop_type in self.COUNT_PROPS:
-            p_over, p_under = _negbin_over_under_probs(mu, var, line)
-        else:
-            p_over, p_under = _normal_over_under_probs(mu, pred["std_dev"], line)
+        p_over, p_under = _negbin_over_under_probs(mu, var, line)
 
         cal = self.models[prop_type].get("ou_calibrator")
         if cal is not None:
@@ -1331,9 +1266,6 @@ class PlayerPropModelTrainer:
                     self.models[pt] = joblib.load(os.path.join(path, f"player_{prefix}_model.pkl"))
                     self.scalers[pt] = joblib.load(os.path.join(path, f"player_{prefix}_scaler.pkl"))
                     self.feature_columns[pt] = joblib.load(os.path.join(path, f"player_{prefix}_features.pkl"))
-                    if isinstance(self.models[pt], dict):
-                        self.dispersion_models[pt] = self.models[pt].get("dispersion")
-                        self.prob_calibrators[pt] = self.models[pt].get("ou_calibrator")
             return True
         except Exception as e:
             print(f"Could not load player prop models: {e}")

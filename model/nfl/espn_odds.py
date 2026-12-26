@@ -17,6 +17,7 @@ from typing import Any
 import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from model.espn_odds import PROVIDER_ID, _close, _draftkings_odds, _parse_american, _parse_line
 from model.nfl.config import (
     normalize_nfl_team_abbrev,
     NFL_ABBREV_TO_TEAM,
@@ -24,13 +25,8 @@ from model.nfl.config import (
 )
 from model.nfl.database import save_odds_snapshots
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Constants & HTTP helper
-# ──────────────────────────────────────────────────────────────────────────────
 ESPN_NFL_BASE = "https://site.api.espn.com/apis/site/v2/sports/football/nfl"
-ESPN_NFL_CORE_BASE = "https://sports.core.api.espn.com/v2/sports/football/leagues/nfl"
 BOOKMAKER = "DraftKings"
-PROVIDER_ID = "100"
 SOURCE_LABEL = "ESPN Free"
 USER_AGENT = "bettingapp/1.0 (+nfl-espn)"
 
@@ -83,9 +79,6 @@ def _canonical_nfl_week(season: int | None, week: int | None, season_type: int |
         return playoff_map.get(week)
     return None
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Internal HTTP
-# ──────────────────────────────────────────────────────────────────────────────
 def _fetch_json(
     url: str,
     timeout: int = REQUEST_TIMEOUT,
@@ -103,13 +96,9 @@ def _fetch_json(
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 import json
                 return json.load(resp)
-        except urllib.error.HTTPError as e:
-            last_exc = e
-            if e.code == 404:
-                raise  # Don't retry 404s
-            if attempt < retries:
-                time.sleep(0.5 * (2 ** attempt))
         except Exception as e:
+            if isinstance(e, urllib.error.HTTPError) and e.code == 404:
+                raise  # Don't retry 404s
             last_exc = e
             if attempt < retries:
                 time.sleep(0.5 * (2 ** attempt))
@@ -142,36 +131,6 @@ def _fetch_many(urls: list[str], timeout: int = None, retries: int = None) -> li
         return list(executor.map(fetch, urls))
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Parsing helpers
-# ──────────────────────────────────────────────────────────────────────────────
-def _parse_american(value: Any) -> int | None:
-    """Parse '+165' / '-198' / 'EVEN' into an int, or None if not a valid price."""
-    if value is None:
-        return None
-    text = str(value).strip().upper()
-    if text in ("EVEN", "EV"):
-        return 100
-    try:
-        price = int(float(text))
-    except (ValueError, OverflowError):
-        return None
-    return price if abs(price) >= 100 else None
-
-
-def _parse_line(value: Any) -> float | None:
-    """Parse '+5.5' / '-3' / 'PK' / 'o216.5' / 'u39.5' into a float, or None."""
-    if value is None:
-        return None
-    text = str(value).strip().upper()
-    if text in ("PK", "PICK", "EVEN"):
-        return 0.0
-    try:
-        return float(text.lstrip("OU"))
-    except ValueError:
-        return None
-
-
 def _utc_iso(timestamp: Any) -> str:
     """Normalize ESPN timestamps to 'YYYY-MM-DDTHH:MM:SSZ'."""
     if timestamp is None:
@@ -192,17 +151,13 @@ def _event_status_name(event: dict) -> str | None:
 
 
 def _extract_week_info(board: dict) -> dict[str, Any]:
-    """Extract season, season_type, week, and teams_on_bye from scoreboard."""
+    """Extract season, season_type, and week from scoreboard."""
     season_info = board.get("season") or {}
     week_info = board.get("week") or {}
     return {
         "season": int(season_info.get("year")) if season_info.get("year") else None,
         "season_type": int(season_info.get("type")) if season_info.get("type") else None,
         "week": int(week_info.get("number")) if week_info.get("number") else None,
-        "teams_on_bye": [
-            normalize_nfl_team_abbrev(t) for t in (week_info.get("teamsOnBye") or [])
-            if normalize_nfl_team_abbrev(t)
-        ],
     }
 
 
@@ -229,22 +184,6 @@ def _parse_competitors(competition: dict) -> tuple[dict, dict] | None:
     return None
 
 
-def _draftkings_odds(competition: dict) -> dict | None:
-    """Extract DraftKings odds entry from competition odds list."""
-    for entry in competition.get("odds") or []:
-        if entry and str((entry.get("provider") or {}).get("id")) == PROVIDER_ID:
-            return entry
-    return None
-
-
-def _close(odds: dict, market: str, side: str) -> dict:
-    """Get close sub-dict for a market/side."""
-    return ((odds.get(market) or {}).get(side) or {}).get("close") or {}
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Scoreboard & Week Info
-# ──────────────────────────────────────────────────────────────────────────────
 def fetch_espn_nfl_scoreboard(
     season: int | None = None,
     week: int | None = None,
@@ -269,9 +208,6 @@ def fetch_espn_nfl_scoreboard(
     return _fetch_json(url)
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Live DraftKings Odds
-# ──────────────────────────────────────────────────────────────────────────────
 def _parse_matchup_odds(
     event: dict,
     season: int | None,
@@ -307,10 +243,7 @@ def _parse_matchup_odds(
     if canon_week is None:
         return []
 
-    if season is not None and canon_week is not None:
-        game_id = f"{season}_{int(canon_week):02d}_{away['abbrev']}_{home['abbrev']}"
-    else:
-        game_id = f"espn_nfl_{event_id}"
+    game_id = f"{season}_{int(canon_week):02d}_{away['abbrev']}_{home['abbrev']}"
 
     base = {
         "game_id": game_id,
@@ -414,9 +347,6 @@ def fetch_espn_nfl_odds(
     return df, SOURCE_LABEL
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Live Injuries & Enriched Weather
-# ──────────────────────────────────────────────────────────────────────────────
 def _parse_injury_comment(injury: dict) -> str | None:
     """Extract comment from injury, falling back to structured details."""
     # shortComment usually absent in NFL ESPN; try defensively
@@ -485,23 +415,6 @@ def fetch_espn_nfl_injuries(event_ids: list[str] | None = None, scoreboard: dict
     return all_injuries
 
 
-def _parse_weather_from_scoreboard(event: dict) -> dict:
-    """Parse weather from scoreboard event (has 'indoor' from venue)."""
-    competition = (event.get("competitions") or [{}])[0]
-    venue = competition.get("venue") or {}
-    indoor = bool(venue.get("indoor"))
-    weather = event.get("weather") or {}
-    return {
-        "indoor": indoor,
-        "temp": weather.get("temperature"),
-        "wind": None,  # scoreboard doesn't have wind; use summary
-        "precip_pct": None,
-        "condition": weather.get("displayValue"),
-        "grass": None,
-        "venue": venue.get("fullName"),
-    }
-
-
 def _parse_weather_from_summary(payload: dict, indoor: bool) -> dict:
     """
     Parse enriched weather from summary gameInfo.
@@ -559,7 +472,6 @@ def fetch_espn_nfl_weather(event_ids: list[str], scoreboard: dict | None = None)
     """
     # First get indoor status from scoreboard if available
     indoor_map = {}
-    neutral_site_map = {}
     if scoreboard:
         for event in scoreboard.get("events") or []:
             raw_id = event.get("id")
@@ -570,13 +482,11 @@ def fetch_espn_nfl_weather(event_ids: list[str], scoreboard: dict | None = None)
                 continue
             competition = (event.get("competitions") or [{}])[0]
             indoor_map[eid] = bool(competition.get("venue", {}).get("indoor"))
-            neutral_site_map[eid] = bool(competition.get("neutralSite"))
 
     payloads = fetch_espn_nfl_event_details(event_ids)
     weather_by_event = {}
     for eid, payload in zip(event_ids, payloads):
         indoor = indoor_map.get(eid, False)
-        neutral_site = neutral_site_map.get(eid, False)
 
         # Fallback: if not in scoreboard (or indoor unknown), determine from summary payload
         if eid not in indoor_map and payload:
@@ -636,9 +546,6 @@ def get_qb_injury_flags(home_team: str, away_team: str, injuries_by_team: dict[s
     return flags
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Scores for Automated Settlement
-# ──────────────────────────────────────────────────────────────────────────────
 def fetch_espn_nfl_scores(
     season: int | None = None,
     week: int | None = None,
@@ -682,10 +589,7 @@ def fetch_espn_nfl_scores(
         if canon_week is None:
             continue
 
-        if season is not None and canon_week is not None:
-            game_id = f"{season}_{int(canon_week):02d}_{away['abbrev']}_{home['abbrev']}"
-        else:
-            game_id = f"espn_nfl_{event_id}"
+        game_id = f"{season}_{int(canon_week):02d}_{away['abbrev']}_{home['abbrev']}"
 
         result = home_score - away_score if home_score is not None and away_score is not None else None
         total = home_score + away_score if home_score is not None and away_score is not None else None

@@ -496,12 +496,6 @@ def _run_gemini(
     }
 
 
-# Descriptive aliases for the backend provider helpers above.
-_call_opencode_cli = _run_opencode
-_call_openai_compat = _run_openai_compat
-_call_gemini = _run_gemini
-
-
 def _run_interaction(
     prompt,
     system_instruction=None,
@@ -786,12 +780,8 @@ def _fmt_american_odds(value):
         return str(value)
     if num != num:
         return str(value)
-    if num > 0:
-        text = str(int(num)) if num.is_integer() else ("%g" % num)
-        return f"+{text}"
-    if num.is_integer():
-        return str(int(num))
-    return "%g" % num
+    text = _fmt_num(num)
+    return f"+{text}" if num > 0 else text
 
 
 _QB_BOOL_STATUS = {
@@ -821,13 +811,6 @@ def _format_qb_flags(qb_flags, home_team, away_team):
     if qb_flags is None or qb_flags == "":
         return ""
     if isinstance(qb_flags, dict):
-        bools = [value for value in qb_flags.values() if isinstance(value, bool)]
-        other_values = [
-            value for value in qb_flags.values()
-            if not isinstance(value, bool) and value is not None and value != ""
-        ]
-        if bools and all(value is False for value in bools) and not other_values:
-            return ""
         bits = []
         for key, value in qb_flags.items():
             if value is None or value == "" or value is False or (isinstance(value, bool) and not value):

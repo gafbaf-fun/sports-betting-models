@@ -107,14 +107,6 @@ def format_ev_output(opportunities_df):
     return "\n".join(lines)
 
 
-def get_best_ev_by_game(opportunities_df):
-    """Return the single highest-EV opportunity per game."""
-    if opportunities_df.empty:
-        return pd.DataFrame()
-    best = opportunities_df.loc[opportunities_df.groupby("game_id")["expected_value"].idxmax()]
-    return best.sort_values("expected_value", ascending=False)
-
-
 def summarize_opportunities(opportunities_df):
     """Return summary statistics dict for an opportunities DataFrame."""
     if opportunities_df.empty:

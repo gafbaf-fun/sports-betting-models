@@ -20,8 +20,21 @@ def _bin_labels(prob_bins):
     return [f"{prob_bins[i]:.2f}-{prob_bins[i + 1]:.2f}" for i in range(len(prob_bins) - 1)]
 
 
+def _save_factor(cal_type, category, preds, wins, conn):
+    pred_avg = float(preds.mean())
+    actual_wr = float(wins.mean())
+    factor = max(0.7, min(1.3, actual_wr / pred_avg if pred_avg > 0 else 1.0))
+    save_calibration_factor(cal_type, category, len(preds), pred_avg, actual_wr, factor, conn)
+    return {
+        "factor": factor,
+        "sample_count": len(preds),
+        "predicted_prob_avg": pred_avg,
+        "actual_win_rate": actual_wr,
+    }
+
+
 def calculate_prob_bin_factors(df, prob_col="model_prob", outcome_col="won",
-                               min_samples=CALIBRATION_MIN_SAMPLES, prob_bins=PROB_BINS, conn=None):
+                               min_samples=CALIBRATION_MIN_SAMPLES, prob_bins=PROB_BINS, *, conn):
     """Compute and persist probability-bin calibration factors from a DataFrame."""
     if df.empty or len(df) < min_samples:
         return {}
@@ -29,27 +42,11 @@ def calculate_prob_bin_factors(df, prob_col="model_prob", outcome_col="won",
     labels = _bin_labels(prob_bins)
     binned = pd.cut(df[prob_col], bins=prob_bins, labels=labels, include_lowest=True)
     results = {}
-    owns = conn is None
-    if owns:
-        conn = get_connection()
-    try:
-        for label in labels:
-            sub = df[binned == label]
-            if len(sub) < min_samples:
-                continue
-            pred_avg = float(sub[prob_col].mean())
-            actual_wr = float(sub[outcome_col].mean())
-            factor = max(0.7, min(1.3, actual_wr / pred_avg if pred_avg > 0 else 1.0))
-            results[label] = {
-                "factor": factor,
-                "sample_count": len(sub),
-                "predicted_prob_avg": pred_avg,
-                "actual_win_rate": actual_wr,
-            }
-            save_calibration_factor("prob_bin", label, len(sub), pred_avg, actual_wr, factor, conn)
-    finally:
-        if owns:
-            conn.close()
+    for label in labels:
+        sub = df[binned == label]
+        if len(sub) < min_samples:
+            continue
+        results[label] = _save_factor("prob_bin", label, sub[prob_col], sub[outcome_col], conn)
     return results
 
 
@@ -77,19 +74,9 @@ class CalibrationTracker:
 
     def _save_grouped_factors(self, cal_type, df, group_col, conn):
         for category, grp in df.groupby(group_col):
-            n = len(grp)
-            if n < self.min_samples:
+            if len(grp) < self.min_samples:
                 continue
-            pred_avg = float(grp["model_prob"].mean())
-            actual_wr = float(grp["won"].mean())
-            factor = max(0.7, min(1.3, actual_wr / pred_avg if pred_avg > 0 else 1.0))
-            self.factors[cal_type][category] = {
-                "factor": factor,
-                "sample_count": n,
-                "predicted_prob_avg": pred_avg,
-                "actual_win_rate": actual_wr,
-            }
-            save_calibration_factor(cal_type, category, n, pred_avg, actual_wr, factor, conn)
+            self.factors[cal_type][category] = _save_factor(cal_type, category, grp["model_prob"], grp["won"], conn)
 
     def calculate_all_factors(self):
         df = get_resolved_bets_for_calibration()
@@ -99,7 +86,7 @@ class CalibrationTracker:
         conn = get_connection()
         try:
             self.factors["prob_bin"].update(
-                calculate_prob_bin_factors(df, "model_prob", "won", self.min_samples, self.prob_bins, conn)
+                calculate_prob_bin_factors(df, "model_prob", "won", self.min_samples, self.prob_bins, conn=conn)
             )
             ml_df = df[df["bet_type"] == "moneyline"]
             if not ml_df.empty:
@@ -129,22 +116,6 @@ class CalibrationTracker:
         if prob >= self.prob_bins[-2]:
             return f"{self.prob_bins[-2]:.2f}-{self.prob_bins[-1]:.2f}"
         return None
-
-    def get_factors_summary(self):
-        if not self._loaded:
-            self.load_factors()
-        return {
-            cal_type: {
-                cat: {
-                    "factor": round(d["factor"], 3),
-                    "samples": d["sample_count"],
-                    "predicted": round(d["predicted_prob_avg"], 3),
-                    "actual": round(d["actual_win_rate"], 3),
-                }
-                for cat, d in factors.items()
-            }
-            for cal_type, factors in self.factors.items()
-        }
 
     def has_sufficient_data(self):
         if not self._loaded:

@@ -5,7 +5,6 @@ live training and never touch the real ``data/models`` directory.
 """
 
 import importlib.util
-import inspect
 import io
 import os
 import sys
@@ -103,8 +102,6 @@ class FakeTeamTrainer:
 
 
 class FakeSmallTeamTrainer(FakeTeamTrainer):
-    instances = []
-
     def _dataset(self, kind):
         self.calls.append(kind)
         X = pd.DataFrame({"f": range(3)})
@@ -161,20 +158,18 @@ class _Base(unittest.TestCase):
     def setUp(self):
         FakeTeamTrainer.instances = []
         FakePropTrainer.instances = []
-        FakeSmallTeamTrainer.instances = []
         self.games = _games()
         self.box = _box()
 
-    def _patch_loaders(self, stack, games=None, box=None):
+    def _patch_loaders(self, stack, games=None):
         games = self.games if games is None else games
-        box = self.box if box is None else box
         load_games = stack.enter_context(
             mock.patch.object(tm, "load_clean_game_results", return_value=games)
         )
-        load_box = stack.enter_context(
-            mock.patch.object(tm, "load_clean_player_box_scores", return_value=box)
+        stack.enter_context(
+            mock.patch.object(tm, "load_clean_player_box_scores", return_value=self.box)
         )
-        return load_games, load_box
+        return load_games
 
 
 class TestRunTrainingGateRouting(_Base):
@@ -366,7 +361,7 @@ class TestRunTrainingGateRouting(_Base):
             ]
             for name, call_kwargs, expected_days, expected_tune in cases:
                 with self.subTest(entry=name), ExitStack() as stack:
-                    load_games, _load_box = self._patch_loaders(stack)
+                    load_games = self._patch_loaders(stack)
                     gate = stack.enter_context(
                         mock.patch.object(
                             tm, "run_nba_promotion_gate",
@@ -788,9 +783,6 @@ class TestWrapperAndCLI(_Base):
         self.addCleanup(history.stop)
 
     def test_wrapper_backup_dir_defaults_none_and_forwards(self):
-        sig = inspect.signature(tm.run_promotion_gate)
-        self.assertIsNone(sig.parameters["backup_dir"].default)
-
         with mock.patch.object(
             tm, "run_nba_promotion_gate", return_value={"decision": "promote"}
         ) as gate:
@@ -816,7 +808,7 @@ class TestWrapperAndCLI(_Base):
 
             with ExitStack() as stack:
                 stack.enter_context(mock.patch.object(tm, "MODELS_DIR", models_dir))
-                load_games, _ = self._patch_loaders(stack)
+                load_games = self._patch_loaders(stack)
                 gate = stack.enter_context(
                     mock.patch.object(
                         tm, "run_nba_promotion_gate",

@@ -111,7 +111,6 @@ def _read_account(path):
 
 def load_account(path=None):
     """Load the account file for display, returning an unset account if missing/corrupt."""
-    path = path or ACCOUNT_PATH
     account, status = _read_account(path)
     if account is None:
         empty = _empty_account()

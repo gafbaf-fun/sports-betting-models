@@ -1,5 +1,4 @@
 """Offline tests for immutable NFL reception pair capture (temp DBs only)."""
-from __future__ import annotations
 
 import json
 import os
@@ -59,7 +58,6 @@ def _make_row(**changes):
         "best_over_book": "DraftKings",
         "best_under_book": "DraftKings",
         "reception_spec": spec,
-        "prior_games": 8.0,
         "in_training_population": True,
         "elig_receiving": 1.0,
     }
@@ -97,7 +95,6 @@ class ReceptionCaptureTests(unittest.TestCase):
         finally:
             conn.close()
 
-    # -- push, shadow multiplier and baseline agreement -------------------
     def test_integer_line_push_and_shadow_multiplier(self):
         row = _make_row(line=5.0)
         self.assertEqual(self._save([row]), 1)
@@ -156,7 +153,6 @@ class ReceptionCaptureTests(unittest.TestCase):
                 places=12,
             )
 
-    # -- quote provenance -------------------------------------------------
     def test_real_quote_requires_strict_provenance(self):
         rows = [
             _make_row(player_id="p-real"),
@@ -204,7 +200,6 @@ class ReceptionCaptureTests(unittest.TestCase):
         self.assertEqual(self._save([row]), 0)
         self.assertEqual(self._rows(), [])
 
-    # -- idempotency and immutability -------------------------------------
     def test_same_snapshot_is_idempotent_and_immutable(self):
         row = _make_row()
         self.assertEqual(self._save([row]), 1)
@@ -238,7 +233,6 @@ class ReceptionCaptureTests(unittest.TestCase):
             conn.close()
         self.assertIsNotNone(exists)
 
-    # -- pregame cutoff and late filtering --------------------------------
     def test_cutoff_and_late_rows_are_dropped(self):
         rows = [
             _make_row(player_id="p-equal", commence_time="2026-12-14T12:00:00Z"),
@@ -268,7 +262,6 @@ class ReceptionCaptureTests(unittest.TestCase):
             "2026-12-14T12:00:00+00:00",
         )
 
-    # -- scope: main-only, canonical ids, valid distributions -------------
     def test_non_main_and_invalid_rows_are_dropped(self):
         rows = [
             _make_row(player_id="p-valid"),
@@ -293,7 +286,6 @@ class ReceptionCaptureTests(unittest.TestCase):
         self.assertEqual(self._save(rows), 1)
         self.assertEqual([row["player_id"] for row in self._rows()], ["p-valid"])
 
-    # -- feature audit and training eligibility ---------------------------
     def test_feature_audit_and_eligibility(self):
         rows = [
             _make_row(player_id="p-eligible"),

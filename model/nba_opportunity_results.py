@@ -48,7 +48,6 @@ from model.utils import parse_minutes
 # ``model.espn_sync._fetch_json`` (timeout/retries below).
 MAX_EVENTS = 20
 MAX_AGE_DAYS = 60
-RECENT_MAX_AGE_DAYS = MAX_AGE_DAYS
 REQUEST_TIMEOUT = 10
 REQUEST_RETRIES = 1
 
@@ -179,17 +178,8 @@ def _today_eastern(today=None):
 
 
 def _parse_iso_date(value):
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    text = str(value).strip()
-    if not text:
-        return None
     try:
-        return date.fromisoformat(text[:10])
+        return date.fromisoformat(str(value).strip()[:10])
     except ValueError:
         return None
 
@@ -483,7 +473,6 @@ def _table_columns(conn, table):
 def _grade_in_isolated_db(matched_rows, games_by_id, box_rows_by_game):
     """Grade matched rows in a throwaway DB. Returns (grade_updates, errors)."""
     updates = []
-    settle_errors = 0
     with tempfile.TemporaryDirectory(prefix="nba_missing_events_") as tmpdir:
         temp_db = os.path.join(tmpdir, "isolated.db")
         conn = nba_opportunities._connect(temp_db)
@@ -534,11 +523,7 @@ def _grade_in_isolated_db(matched_rows, games_by_id, box_rows_by_game):
             conn.close()
 
         summary = _resolve_settle()(db_path=temp_db)
-        if isinstance(summary, dict):
-            try:
-                settle_errors = int(summary.get("errors") or 0)
-            except (TypeError, ValueError):
-                settle_errors = 0
+        settle_errors = summary["errors"]
 
         conn = sqlite3.connect(temp_db)
         conn.row_factory = sqlite3.Row

@@ -115,9 +115,6 @@ def minutes_review(
     season_min: Any = None,
     returning_from_absence: Any = None,
     projection_known: bool = False,
-    min_minutes: float = MIN_PLAYABLE_MINUTES,
-    high_std: float = HIGH_MINUTES_STD,
-    recent_shift: float = RECENT_MINUTES_SHIFT,
 ) -> Dict[str, Any]:
     """Resolve a player's minutes signal into hold reasons plus advisory flags.
 
@@ -149,7 +146,7 @@ def minutes_review(
             flags.append("minutes projection unavailable")
             advisory.append("minutes projection unavailable")
     else:
-        if effective < float(min_minutes):
+        if effective < MIN_PLAYABLE_MINUTES:
             reasons.append(f"minutes/role uncertainty ({effective:g} min proj)")
             flags.append(f"minutes/role uncertainty ({effective:g} min proj)")
             codes.append("minutes_role_uncertainty")
@@ -159,13 +156,13 @@ def minutes_review(
             codes.append("returning_from_absence")
 
     std = _finite(min_std_10)
-    if std is not None and std >= float(high_std):
+    if std is not None and std >= HIGH_MINUTES_STD:
         note = f"high minutes volatility (std {std:g} over last 10)"
         flags.append(note)
         advisory.append(note)
     recent = _finite(min_last_3)
     season = _finite(season_min)
-    if recent is not None and season is not None and abs(recent - season) >= float(recent_shift):
+    if recent is not None and season is not None and abs(recent - season) >= RECENT_MINUTES_SHIFT:
         note = f"recent minutes shift ({recent:g} vs season {season:g})"
         flags.append(note)
         advisory.append(note)

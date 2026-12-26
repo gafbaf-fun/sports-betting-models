@@ -101,35 +101,51 @@ class TestDashboardPrefs(unittest.TestCase):
         self.assertEqual(got, prefs.DEFAULT_PREFS)
 
 
+_CAPTURE_CONTROLS = """
+def capture(scored, **kw):
+    st.session_state["seen_controls"] = kw
+    return {"picks": [], "sizing": None}
+app.assemble_card = capture
+"""
+
+_SWITCH_PAGE = """
+if st.session_state.get("which_page", "card") == "card":
+    app.page_card()
+else:
+    st.write("other page")
+"""
+
+
 class TestCardWidgetRepeatedChanges(unittest.TestCase):
     """AppTest regression: card-page widgets must accept consecutive changes.
 
     Runs in a temp dir; no real data/ access. Scoring is stubbed.
     """
 
-    def test_repeated_changes_stick_and_persist(self):
+    def _card_app(self, td, stubs="", page="app.page_card()"):
+        """The card page as an unrun AppTest with its files in ``td`` and scoring stubbed."""
         try:
             from streamlit.testing.v1 import AppTest
         except Exception as e:  # pragma: no cover - streamlit testing unavailable
             self.skipTest(f"AppTest unavailable: {e}")
 
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        with tempfile.TemporaryDirectory() as td:
-            prefs_path = os.path.join(td, "dashboard_prefs.json")
-            account_path = os.path.join(td, "account.json")
-            tracker_path = os.path.join(td, "bet_tracker.json")
-            script = f"""
+        self.prefs_path = os.path.join(td, "dashboard_prefs.json")
+        self.account_path = os.path.join(td, "account.json")
+        self.tracker_path = os.path.join(td, "bet_tracker.json")
+        return AppTest.from_string(f"""
 import sys
 sys.path.insert(0, {repo_root!r})
+import streamlit as st
 
 import dashboard.app as app
 import dashboard.prefs as prefs_mod
 from model import account as account_mod
 from model import daily_bet_tracker
 
-prefs_mod.PREFS_PATH = {prefs_path!r}
-account_mod.ACCOUNT_PATH = {account_path!r}
-daily_bet_tracker.TRACKER_PATH = {tracker_path!r}
+prefs_mod.PREFS_PATH = {self.prefs_path!r}
+account_mod.ACCOUNT_PATH = {self.account_path!r}
+daily_bet_tracker.TRACKER_PATH = {self.tracker_path!r}
 
 app.score_slate = lambda include_threes=False: {{
     "generated_at": "2026-12-09T12:00:00",
@@ -142,11 +158,13 @@ app.score_slate = lambda include_threes=False: {{
 app.load_scored_slate = lambda **kw: None
 app.save_scored_slate = lambda scored: None
 app.assemble_card = lambda scored, **kw: {{"picks": [], "sizing": None}}
+{stubs}
+{page}
+""", default_timeout=60)
 
-app.page_card()
-"""
-            at = AppTest.from_string(script, default_timeout=60)
-            at.run()
+    def test_repeated_changes_stick_and_persist(self):
+        with tempfile.TemporaryDirectory() as td:
+            at = self._card_app(td).run()
             self.assertEqual([str(e.value) for e in at.exception], [])
 
             def slider(key, value):
@@ -155,7 +173,7 @@ app.page_card()
                 self.assertEqual(at.slider(key=key).value, value)
 
             def disk():
-                with open(prefs_path, "r", encoding="utf-8") as f:
+                with open(self.prefs_path, "r", encoding="utf-8") as f:
                     return json.load(f)
 
             for v in (40, 45, 50, 20):
@@ -191,48 +209,8 @@ app.page_card()
 
     def test_parlay_stake_survives_bankroll_changes(self):
         """AppTest regression: moving the bankroll must not reset the parlay kicker."""
-        try:
-            from streamlit.testing.v1 import AppTest
-        except Exception as e:  # pragma: no cover - streamlit testing unavailable
-            self.skipTest(f"AppTest unavailable: {e}")
-
-        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with tempfile.TemporaryDirectory() as td:
-            prefs_path = os.path.join(td, "dashboard_prefs.json")
-            account_path = os.path.join(td, "account.json")
-            tracker_path = os.path.join(td, "bet_tracker.json")
-            script = f"""
-import sys
-sys.path.insert(0, {repo_root!r})
-
-import dashboard.app as app
-import dashboard.prefs as prefs_mod
-from model import account as account_mod
-from model import daily_bet_tracker
-
-prefs_mod.PREFS_PATH = {prefs_path!r}
-account_mod.ACCOUNT_PATH = {account_path!r}
-daily_bet_tracker.TRACKER_PATH = {tracker_path!r}
-
-app.score_slate = lambda include_threes=False: {{
-    "generated_at": "2026-12-09T12:00:00",
-    "source": "test",
-    "slate_date": "2026-12-09",
-    "slate": [],
-    "candidates_scored": 0,
-    "eligible_count": 0,
-}}
-app.load_scored_slate = lambda **kw: None
-app.save_scored_slate = lambda scored: None
-def capture(scored, **kw):
-    app.st.session_state["seen_controls"] = kw
-    return {{"picks": [], "sizing": None}}
-app.assemble_card = capture
-
-app.page_card()
-"""
-            at = AppTest.from_string(script, default_timeout=60)
-            at.run()
+            at = self._card_app(td, _CAPTURE_CONTROLS).run()
             self.assertEqual([str(e.value) for e in at.exception], [])
 
             self.assertFalse(at.toggle(key="card_parlay_enabled").value)
@@ -247,7 +225,7 @@ app.page_card()
             self.assertEqual(at.session_state["seen_controls"]["max_teams"], 2)
             at.toggle(key="card_parlay_enabled").set_value(False).run()
             self.assertEqual(at.session_state["seen_controls"]["parlay_stake"], 0)
-            self.assertFalse(prefs.load_prefs(prefs_path)["parlay_enabled"])
+            self.assertFalse(prefs.load_prefs(self.prefs_path)["parlay_enabled"])
             self.assertEqual([str(e.value) for e in at.exception], [])
             self.assertEqual(at.number_input(key="card_parlay_stake").value, 3.0)
 
@@ -257,49 +235,14 @@ app.page_card()
                 self.assertEqual(at.slider(key="card_bankroll").value, v)
                 self.assertEqual(at.number_input(key="card_parlay_stake").value, 3.0)
 
-            with open(prefs_path, "r", encoding="utf-8") as f:
+            with open(self.prefs_path, "r", encoding="utf-8") as f:
                 self.assertEqual(json.load(f)["parlay_stake"], 3.0)
 
     def test_controls_survive_visiting_another_page(self):
         """AppTest regression: leaving the card page and coming back must keep the
         user's changes (and must not overwrite saved prefs with stale defaults)."""
-        try:
-            from streamlit.testing.v1 import AppTest
-        except Exception as e:  # pragma: no cover - streamlit testing unavailable
-            self.skipTest(f"AppTest unavailable: {e}")
-
-        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with tempfile.TemporaryDirectory() as td:
-            prefs_path = os.path.join(td, "dashboard_prefs.json")
-            account_path = os.path.join(td, "account.json")
-            tracker_path = os.path.join(td, "bet_tracker.json")
-            script = f"""
-import sys
-sys.path.insert(0, {repo_root!r})
-import streamlit as st
-
-import dashboard.app as app
-import dashboard.prefs as prefs_mod
-from model import account as account_mod
-from model import daily_bet_tracker
-
-prefs_mod.PREFS_PATH = {prefs_path!r}
-account_mod.ACCOUNT_PATH = {account_path!r}
-daily_bet_tracker.TRACKER_PATH = {tracker_path!r}
-
-app.score_slate = lambda include_threes=False: {{"generated_at": "2026-12-09T12:00:00",
-    "source": "test", "slate_date": "2026-12-09", "slate": []}}
-app.load_scored_slate = lambda **kw: None
-app.save_scored_slate = lambda scored: None
-app.assemble_card = lambda scored, **kw: {{"picks": [], "sizing": None}}
-
-if st.session_state.get("which_page", "card") == "card":
-    app.page_card()
-else:
-    st.write("other page")
-"""
-            at = AppTest.from_string(script, default_timeout=60)
-            at.run()
+            at = self._card_app(td, page=_SWITCH_PAGE).run()
             at.slider(key="card_bankroll").set_value(120).run()
             at.slider(key="card_n_picks").set_value(5).run()
             at.number_input(key="card_parlay_stake").set_value(4.0).run()
@@ -318,7 +261,7 @@ else:
             self.assertEqual(at.slider(key="card_min_ev_pct").value, 8)
             self.assertEqual(at.radio(key="card_sizing_method").value, "equal")
             self.assertFalse(at.checkbox(key="card_whole_dollars").value)
-            with open(prefs_path, "r", encoding="utf-8") as f:
+            with open(self.prefs_path, "r", encoding="utf-8") as f:
                 saved = json.load(f)
             self.assertEqual(
                 (saved["bankroll"], saved["n_picks"], saved["parlay_stake"],
@@ -329,38 +272,11 @@ else:
     def test_card_page_survives_corrupt_account_file(self):
         """AppTest regression: a corrupt account file shows an error but the page (and the
         set-balance form used to repair it) still renders."""
-        try:
-            from streamlit.testing.v1 import AppTest
-        except Exception as e:  # pragma: no cover - streamlit testing unavailable
-            self.skipTest(f"AppTest unavailable: {e}")
-
-        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         for payload in ("{not json", '{"balance": "abc"}', '{"balance": 5, "applied_bet_ids": [1]}'):
             with tempfile.TemporaryDirectory() as td:
-                prefs_path = os.path.join(td, "dashboard_prefs.json")
-                account_path = os.path.join(td, "account.json")
-                tracker_path = os.path.join(td, "bet_tracker.json")
-                with open(account_path, "w") as f:
+                with open(os.path.join(td, "account.json"), "w") as f:
                     f.write(payload)
-                script = f"""
-import sys
-sys.path.insert(0, {repo_root!r})
-import dashboard.app as app
-import dashboard.prefs as prefs_mod
-from model import account as account_mod
-from model import daily_bet_tracker
-
-prefs_mod.PREFS_PATH = {prefs_path!r}
-account_mod.ACCOUNT_PATH = {account_path!r}
-daily_bet_tracker.TRACKER_PATH = {tracker_path!r}
-app.score_slate = lambda include_threes=False: {{"generated_at": "2026-12-09T12:00:00",
-    "source": "test", "slate_date": "2026-12-09", "slate": []}}
-app.load_scored_slate = lambda **kw: None
-app.save_scored_slate = lambda scored: None
-app.assemble_card = lambda scored, **kw: {{"picks": [], "sizing": None}}
-app.page_card()
-"""
-                at = AppTest.from_string(script, default_timeout=60).run()
+                at = self._card_app(td).run()
                 self.assertEqual([str(e.value) for e in at.exception], [], payload)
                 self.assertTrue(any("corrupt" in e.value for e in at.error), payload)
                 self.assertIsNotNone(at.number_input(key="set_bal_input"))
@@ -368,39 +284,12 @@ app.page_card()
     def test_balance_prefill_refreshes_when_open_stakes_appear(self):
         """AppTest regression: logging bets changes the DraftKings pre-fill; the field
         must follow it so a stale value can't be resubmitted (overstating the balance)."""
-        try:
-            from streamlit.testing.v1 import AppTest
-        except Exception as e:  # pragma: no cover - streamlit testing unavailable
-            self.skipTest(f"AppTest unavailable: {e}")
-
-        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with tempfile.TemporaryDirectory() as td:
-            prefs_path = os.path.join(td, "dashboard_prefs.json")
-            account_path = os.path.join(td, "account.json")
-            tracker_path = os.path.join(td, "bet_tracker.json")
-            with open(account_path, "w") as f:
+            with open(os.path.join(td, "account.json"), "w") as f:
                 json.dump({"balance": 103.0, "applied_bet_ids": [], "history": []}, f)
-            script = f"""
-import sys
-sys.path.insert(0, {repo_root!r})
-import dashboard.app as app
-import dashboard.prefs as prefs_mod
-from model import account as account_mod
-from model import daily_bet_tracker
-
-prefs_mod.PREFS_PATH = {prefs_path!r}
-account_mod.ACCOUNT_PATH = {account_path!r}
-daily_bet_tracker.TRACKER_PATH = {tracker_path!r}
-app.score_slate = lambda include_threes=False: {{"generated_at": "2026-12-09T12:00:00",
-    "source": "test", "slate_date": "2026-12-09", "slate": []}}
-app.load_scored_slate = lambda **kw: None
-app.save_scored_slate = lambda scored: None
-app.assemble_card = lambda scored, **kw: {{"picks": [], "sizing": None}}
-app.page_card()
-"""
-            at = AppTest.from_string(script, default_timeout=60).run()
+            at = self._card_app(td).run()
             self.assertEqual(at.number_input(key="set_bal_input").value, 103.0)
-            with open(tracker_path, "w") as f:
+            with open(self.tracker_path, "w") as f:
                 json.dump({"bets": [{"bet_id": "b1", "status": "PENDING", "stake": 35.0,
                                      "game_date": "2026-12-10"}]}, f)
             at.run()
@@ -410,44 +299,17 @@ app.page_card()
 
     def test_submitting_one_balance_form_keeps_the_other_forms_input(self):
         """AppTest regression: setting the balance must not wipe a half-typed adjustment."""
-        try:
-            from streamlit.testing.v1 import AppTest
-        except Exception as e:  # pragma: no cover - streamlit testing unavailable
-            self.skipTest(f"AppTest unavailable: {e}")
-
-        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with tempfile.TemporaryDirectory() as td:
-            prefs_path = os.path.join(td, "dashboard_prefs.json")
-            account_path = os.path.join(td, "account.json")
-            tracker_path = os.path.join(td, "bet_tracker.json")
-            with open(account_path, "w") as f:
+            with open(os.path.join(td, "account.json"), "w") as f:
                 json.dump({"balance": 103.0, "applied_bet_ids": [], "history": []}, f)
-            script = f"""
-import sys
-sys.path.insert(0, {repo_root!r})
-import dashboard.app as app
-import dashboard.prefs as prefs_mod
-from model import account as account_mod
-from model import daily_bet_tracker
-
-prefs_mod.PREFS_PATH = {prefs_path!r}
-account_mod.ACCOUNT_PATH = {account_path!r}
-daily_bet_tracker.TRACKER_PATH = {tracker_path!r}
-app.score_slate = lambda include_threes=False: {{"generated_at": "2026-12-09T12:00:00",
-    "source": "test", "slate_date": "2026-12-09", "slate": []}}
-app.load_scored_slate = lambda **kw: None
-app.save_scored_slate = lambda scored: None
-app.assemble_card = lambda scored, **kw: {{"picks": [], "sizing": None}}
-app.page_card()
-"""
-            at = AppTest.from_string(script, default_timeout=60).run()
+            at = self._card_app(td).run()
             at.number_input(key="adj_amt").set_value(25.0)
             at.text_input(key="adj_reason").set_value("football win")
             at.number_input(key="set_bal_input").set_value(110.0)
             next(b for b in at.button if b.label == "Set balance").click()
             at.run()
             self.assertEqual([str(e.value) for e in at.exception], [])
-            with open(account_path) as f:
+            with open(self.account_path) as f:
                 self.assertEqual(json.load(f)["balance"], 110.0)
             self.assertEqual(at.number_input(key="adj_amt").value, 25.0)
             self.assertEqual(at.text_input(key="adj_reason").value, "football win")

@@ -4,32 +4,14 @@ import os
 import tempfile
 import unittest
 
-from dashboard import nfl_views
+from streamlit.testing.v1 import AppTest
+
+try:  # discover puts tests/ on sys.path; dotted invocation does not
+    from test_dashboard_nfl_props_cache import _exceptions
+except ImportError:  # pragma: no cover
+    from tests.test_dashboard_nfl_props_cache import _exceptions
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-_ORIGINAL = {
-    name: getattr(nfl_views, name)
-    for name in ("save_accuracy_summary", "load_accuracy_summary", "NFL_ACCURACY_SUMMARY_PATH", "ACCURACY_SUMMARY_PATH")
-    if hasattr(nfl_views, name)
-}
-
-
-def _restore():
-    for name, value in _ORIGINAL.items():
-        setattr(nfl_views, name, value)
-
-
-def _apptest():
-    try:
-        from streamlit.testing.v1 import AppTest
-        return AppTest
-    except Exception as exc:
-        raise unittest.SkipTest(f"AppTest unavailable: {exc}")
-
-
-def _exceptions(at):
-    return [str(e.value) for e in getattr(at, "exception", [])]
 
 
 def _all_text(at):
@@ -164,7 +146,6 @@ _orig = {{
     "path": nfl_views.NFL_ACCURACY_SUMMARY_PATH,
     "save": nfl_views.save_accuracy_summary,
     "ledger": app.ledger_performance,
-    "page": app.page_performance,
 }}
 nfl_views.NFL_ACCURACY_SUMMARY_PATH = {acc!r}
 nfl_views.save_accuracy_summary = lambda out_path=None, **kw: None
@@ -178,18 +159,13 @@ try:
     app.page_performance()
 finally:
     app.ledger_performance = _orig["ledger"]
-    app.page_performance = _orig["page"]
     nfl_views.NFL_ACCURACY_SUMMARY_PATH = _orig["path"]
     nfl_views.save_accuracy_summary = _orig["save"]
 """
 
 
 class TestAccuracySection(unittest.TestCase):
-    def tearDown(self):
-        _restore()
-
     def test_missing_file_message_and_button(self):
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             script, _cap = _section_script(td, "missing.json")
             at = AppTest.from_string(script, default_timeout=60).run()
@@ -200,7 +176,6 @@ class TestAccuracySection(unittest.TestCase):
             self.assertTrue(any(b.label == "Recompute now" for b in at.button))
 
     def test_recompute_button_calls_saver_with_temp_path(self):
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             acc = os.path.join(td, "acc.json")
             _write_payload(acc)
@@ -215,7 +190,6 @@ class TestAccuracySection(unittest.TestCase):
             self.assertEqual(entries[-1]["out_path"], acc)
 
     def test_full_render_live_low_sample_and_profitability_zero(self):
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             _write_payload(os.path.join(td, "acc.json"), live_games=3, prof_n=0)
             script, _cap = _section_script(td)
@@ -260,7 +234,6 @@ class TestAccuracySection(unittest.TestCase):
             self.assertIn("only include players who played", backtest_text)
 
     def test_missing_fields_do_not_crash(self):
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             path = os.path.join(td, "acc.json")
             payload = {"generated_at": None, "sources": {"live": _summary(missing=True), "backtest": {}}}
@@ -273,7 +246,6 @@ class TestAccuracySection(unittest.TestCase):
 
     def test_stale_warning_and_notable_features_and_low_profitability(self):
         from datetime import datetime, timedelta, timezone
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             old = (datetime.now(timezone.utc) - timedelta(days=20)).isoformat()
             acc = os.path.join(td, "acc.json")
@@ -294,7 +266,6 @@ class TestAccuracySection(unittest.TestCase):
             self.assertIn("(low sample: n=3)", text)
 
     def test_ledger_failure_still_renders_nfl_accuracy(self):
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             acc = os.path.join(td, "acc.json")
             _write_payload(acc)
@@ -306,7 +277,7 @@ st.cache_data.clear()
 import dashboard.app as app
 import dashboard.nfl_views as nfl_views
 _orig = (nfl_views.NFL_ACCURACY_SUMMARY_PATH, nfl_views.save_accuracy_summary,
-         app.ledger_performance, app.page_performance)
+         app.ledger_performance)
 nfl_views.NFL_ACCURACY_SUMMARY_PATH = {acc!r}
 nfl_views.save_accuracy_summary = lambda out_path=None, **kw: None
 def _boom(sport=None):
@@ -316,7 +287,7 @@ try:
     app.page_performance()
 finally:
     (nfl_views.NFL_ACCURACY_SUMMARY_PATH, nfl_views.save_accuracy_summary,
-     app.ledger_performance, app.page_performance) = _orig
+     app.ledger_performance) = _orig
 """
             at = AppTest.from_string(script, default_timeout=60).run()
             at.radio(key="perf_sport_filter").set_value("nfl").run()
@@ -326,7 +297,6 @@ finally:
             self.assertIn("Model Accuracy (predictions vs actual results)", text)
 
     def test_performance_page_visibility_by_sport(self):
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             _write_payload(os.path.join(td, "acc.json"))
             at = AppTest.from_string(_perf_script(td), default_timeout=60).run()

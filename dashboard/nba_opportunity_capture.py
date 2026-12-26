@@ -31,6 +31,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from config import DEFAULT_BOOKMAKER
+from model.daily_card import eastern_date, has_tipped_off, team_injury_summary
 from model.ev_calculator import calculate_ev
 from model.utils import american_to_decimal, american_to_implied_prob
 
@@ -45,17 +46,6 @@ def _finite(value: Any) -> Optional[float]:
     except (TypeError, ValueError):
         return None
     return number if math.isfinite(number) else None
-
-
-def _is_na(value: Any) -> bool:
-    if value is None:
-        return True
-    try:
-        import pandas as pd
-
-        return bool(pd.isna(value))
-    except Exception:
-        return False
 
 
 def _odds_value(value: Any) -> Optional[float]:
@@ -101,26 +91,6 @@ def _ev(prob: Optional[float], odds: Any, stored: Any = None) -> Optional[float]
         return None
     value = calculate_ev(prob, _odds_value(odds))
     return _finite(value)
-
-
-def _eastern_date(value: Any = None) -> str:
-    try:
-        from model.daily_card import eastern_date
-
-        return eastern_date(value)
-    except Exception:
-        return str(value or datetime.now(timezone.utc).date())[:10]
-
-
-def _has_tipped_off(value: Any) -> bool:
-    if _is_na(value):
-        return False
-    try:
-        from model.daily_card import has_tipped_off
-
-        return bool(has_tipped_off(value))
-    except Exception:
-        return False
 
 
 def _candidate_id(game_date: Any, selection: Any) -> str:
@@ -171,8 +141,6 @@ def _team_injury_context(team, opponent, injuries_by_team):
     if not injuries_by_team:
         return None, None, None
     try:
-        from model.daily_card import team_injury_summary
-
         summary = {t: team_injury_summary(t, injuries_by_team) for t in (team, opponent) if t}
     except Exception:
         summary = None
@@ -207,13 +175,13 @@ def team_candidates(all_preds, injuries_by_team=None) -> List[Dict[str, Any]]:
             continue
         live = pred.get("is_live")
         if live is None:
-            live = _has_tipped_off(pred.get("commence_time"))
+            live = has_tipped_off(pred.get("commence_time"))
         if live:
             continue
         home, away = pred.get("home_team"), pred.get("away_team")
         if not home or not away:
             continue
-        game_date = pred.get("game_date") or _eastern_date(pred.get("commence_time"))
+        game_date = pred.get("game_date") or eastern_date(pred.get("commence_time"))
         base = {
             "game_id": pred.get("game_id"),
             "commence_time": pred.get("commence_time"),
@@ -327,17 +295,10 @@ def _prop_injury_context(pred, injuries_by_team):
         ]
         if mates_out:
             flags.append(f"{team} teammates Out: {', '.join(mates_out)}")
-    summary = None
-    if injuries_by_team:
-        try:
-            from model.daily_card import team_injury_summary
-
-            summary = {
-                t: team_injury_summary(t, injuries_by_team)
-                for t in (pred.get("home_team"), pred.get("away_team")) if t
-            }
-        except Exception:
-            summary = None
+    summary = {
+        t: team_injury_summary(t, injuries_by_team)
+        for t in (pred.get("home_team"), pred.get("away_team")) if t
+    } if injuries_by_team else None
     return ("; ".join(flags) or None), summary
 
 
@@ -356,7 +317,7 @@ def _prop_side_candidates(pred, priced, injuries_by_team):
     if opponent is None and home and away:
         opponent = away if team == home else home
     commence = pred.get("commence_time") or pred.get("game_time") or ""
-    game_date = pred.get("game_date") or _eastern_date(commence)
+    game_date = pred.get("game_date") or eastern_date(commence)
     injury_flag, team_injuries = _prop_injury_context(pred, injuries_by_team)
     # Review state is line-specific: an alternate must never inherit the
     # main line's needs_review / reasons / flags (a clean alternate is
@@ -367,12 +328,7 @@ def _prop_side_candidates(pred, priced, injuries_by_team):
     if not exclude_reason and needs_review:
         reasons = priced.get("review_reasons") or []
         exclude_reason = "; ".join(reasons) or None
-    if priced is pred:
-        # Legacy main rows may carry only minutes_flags instead of the
-        # full review_flags list; alternates get no such fallback.
-        prop_flags = list(priced.get("review_flags") or priced.get("minutes_flags") or [])
-    else:
-        prop_flags = list(priced.get("review_flags") or [])
+    prop_flags = list(priced.get("review_flags") or [])
     disagreement = priced.get("model_market_disagreement")
     if disagreement is None and priced.get("disagreement_pp") is not None:
         disagreement = round(float(priced["disagreement_pp"]) / 100.0, 4)
@@ -434,8 +390,7 @@ def prop_candidates(prop_predictions, injuries_by_team=None) -> Tuple[List[Dict[
 
     ``prop_predictions`` are the main-line prediction dicts after pricing, each
     optionally carrying ``scored_alternates`` (every scored alternate line).
-    When that key is absent the displayed ``ev_alternates`` +
-    ``review_alternates`` are used instead. Every priced scored side is
+    Every priced scored side is
     captured, including lines the page filters out afterwards; players listed
     Out go to ``out_players`` as in a scored slate.
     """
@@ -448,10 +403,7 @@ def prop_candidates(prop_predictions, injuries_by_team=None) -> Tuple[List[Dict[
         is_out = str(pred.get("injury_status") or "").strip().lower() == "out"
         target = out_players if is_out else candidates
         target.extend(_prop_side_candidates(pred, pred, injuries_by_team))
-        alternates = pred.get("scored_alternates")
-        if alternates is None:
-            alternates = list(pred.get("ev_alternates") or []) + list(pred.get("review_alternates") or [])
-        for alt in alternates or []:
+        for alt in pred.get("scored_alternates") or []:
             if isinstance(alt, dict):
                 target.extend(_prop_side_candidates(pred, alt, injuries_by_team))
     candidates = _dedupe(candidates, seen)
@@ -471,7 +423,7 @@ def build_slate(candidates, out_players=None, *, generated_at=None, slate_date=N
     out_players = [c for c in _dedupe(out_players or [], seen) if _has_archivable_odds(c)]
     if slate_date is None:
         dates = sorted({str(c["game_date"])[:10] for c in candidates + out_players if c.get("game_date")})
-        slate_date = dates[0] if dates else _eastern_date()
+        slate_date = dates[0] if dates else eastern_date()
     return {
         "generated_at": generated_at or datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "slate_date": slate_date,
@@ -523,11 +475,3 @@ def capture_slate(slate, db_path=None):
     if db_path is None:
         return archive_slate(slate)
     return archive_slate(slate, db_path=db_path)
-
-
-def capture_team_predictions(all_preds, injuries_by_team=None, db_path=None, **kwargs):
-    return capture_slate(build_team_slate(all_preds, injuries_by_team, **kwargs), db_path=db_path)
-
-
-def capture_prop_predictions(prop_predictions, injuries_by_team=None, db_path=None, **kwargs):
-    return capture_slate(build_prop_slate(prop_predictions, injuries_by_team, **kwargs), db_path=db_path)

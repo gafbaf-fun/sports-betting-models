@@ -6,10 +6,9 @@ and safe numeric/minute parsing to eliminate cross-module duplication.
 import math
 import re
 import unicodedata
-from config import TEAM_NAME_TO_ABBREV, ABBREV_TO_TEAM
+from config import TEAM_NAME_TO_ABBREV
 
 _SUFFIX_RE = re.compile(r"\s+(Jr\.?|Sr\.?|II|III|IV|V)$", re.IGNORECASE)
-_DNP_VALUES = {"", "0", "00", "00:00", "0:00", "none", "nan"}
 
 
 def american_to_decimal(american_odds):
@@ -90,11 +89,6 @@ def team_to_abbrev(team_name):
     return TEAM_NAME_TO_ABBREV.get(team_name, team_name)
 
 
-def abbrev_to_team(abbrev):
-    """Convert 3-letter abbreviation to canonical full team name."""
-    return ABBREV_TO_TEAM.get(abbrev, abbrev)
-
-
 def normalize_player_name(name):
     """Strip suffixes and diacritics and lowercase for fuzzy player matching."""
     if not name:
@@ -106,11 +100,6 @@ def normalize_player_name(name):
 
 def is_valid_minutes(min_val):
     """Return True if a box-score minutes value represents actual playing time (> 0 min)."""
-    if min_val is None:
-        return False
-    s = str(min_val).strip().lower()
-    if s in _DNP_VALUES:
-        return False
     return parse_minutes(min_val) > 0.0
 
 

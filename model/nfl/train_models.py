@@ -72,11 +72,9 @@ def main(argv=None):
     parser.add_argument("--backtest", action="store_true", help="Run the season-by-season walk-forward backtest")
     parser.add_argument("--skip-backtest", action="store_true", help="Train production models without the backtest")
     args = parser.parse_args(argv)
-    db_path = args.db or config.NFL_DATABASE_PATH
-    model_dir = args.model_dir or config.NFL_MODEL_DIR
     if args.backtest and not args.skip_backtest:
-        run_nfl_walk_forward_backtest(db_path=db_path, save_dir=model_dir)
-    train_production(db_path=db_path, model_dir=model_dir)
+        run_nfl_walk_forward_backtest(db_path=args.db, save_dir=args.model_dir)
+    train_production(db_path=args.db, model_dir=args.model_dir)
     return 0
 
 

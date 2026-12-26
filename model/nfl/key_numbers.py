@@ -30,9 +30,6 @@ from scipy.special import ndtr
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from model.nfl.config import NFL_KEY_NUMBER_BAD_SIDE_BUFFER  # noqa: E402
 
-# ---------------------------------------------------------------------------
-# Defaults
-# ---------------------------------------------------------------------------
 # Scale of the underlying Normal. With key weights applied the realized std of
 # the PMF is ~1 point smaller (14.3 -> ~13.0, the typical NFL RMSE of final
 # margin vs. closing spread). ``fit_margin_distribution`` returns this scale.
@@ -69,9 +66,6 @@ KEY_HOOK_SEVERITY = {3: 1.0, 7: 1.0, 10: 0.5, 14: 0.5}
 _EPS = 1e-9
 
 
-# ---------------------------------------------------------------------------
-# Odds helpers
-# ---------------------------------------------------------------------------
 def american_to_decimal(american_odds):
     """American odds (-110, +150) -> decimal odds (1.909, 2.5).
 
@@ -89,9 +83,6 @@ def american_to_implied(american_odds):
     return 1.0 / american_to_decimal(american_odds)
 
 
-# ---------------------------------------------------------------------------
-# Discrete distributions
-# ---------------------------------------------------------------------------
 def margin_support(max_margin=DEFAULT_MAX_MARGIN):
     """Integer support ``[-max_margin, ..., +max_margin]`` used by :func:`margin_pmf`."""
     return np.arange(-int(max_margin), int(max_margin) + 1)
@@ -203,18 +194,14 @@ def spread_cover_probs(pred_margin, home_spread, residual_std, key_weights=None,
     return {"home_cover": home, "away_cover": away, "push": push}
 
 
-def moneyline_probs(pred_margin, residual_std, key_weights=None, max_margin=DEFAULT_MAX_MARGIN,
-                    tie_split=True):
+def moneyline_probs(pred_margin, residual_std, key_weights=None, max_margin=DEFAULT_MAX_MARGIN):
     """Home/away win probability from the margin PMF.
 
-    With ``tie_split=True`` the (small) tie mass is split evenly so the two
-    probabilities sum to 1; otherwise ``"tie"`` is returned separately.
+    The (small) tie mass is split evenly so the two probabilities sum to 1.
     """
     res = spread_cover_probs(pred_margin, 0.0, residual_std, key_weights, max_margin)
     home, away, tie = res["home_cover"], res["away_cover"], res["push"]
-    if tie_split:
-        return {"home_win": home + tie / 2.0, "away_win": away + tie / 2.0, "tie": 0.0}
-    return {"home_win": home, "away_win": away, "tie": tie}
+    return {"home_win": home + tie / 2.0, "away_win": away + tie / 2.0, "tie": 0.0}
 
 
 def total_probs(pred_total, total_line, residual_std, integer_weights=None,
@@ -230,9 +217,7 @@ def total_probs(pred_total, total_line, residual_std, integer_weights=None,
     return {"over": over, "under": under, "push": push}
 
 
-# ---------------------------------------------------------------------------
 # Market-anchored pricing
-# ---------------------------------------------------------------------------
 # Multiplying a Normal centred on ``mu`` by zero-centred key weights (w(3)=4.0,
 # w(7)=2.7, ...) drags the PMF's mean/median toward 0. Pricing a spread with
 # ``spread_cover_probs(-home_spread, ...)`` therefore does NOT return the
@@ -260,7 +245,7 @@ def _solve_anchor_location(conditional_prob, target, center, sigma):
                 f"Anchor location target {target:.4f} not bracketed within +/-{max_width:.1f} "
                 f"around {center:.2f}; clamping to endpoint.",
                 RuntimeWarning,
-                stacklevel=3,
+                stacklevel=4,
             )
             return float(lo if abs(f_lo) < abs(f_hi) else hi)
         width = min(max_width, width * 1.5)
@@ -269,6 +254,23 @@ def _solve_anchor_location(conditional_prob, target, center, sigma):
     if f_hi == 0.0:
         return float(hi)
     return float(brentq(f, lo, hi, xtol=1e-10, rtol=1e-12, maxiter=200))
+
+
+def _solve_weighted_location(support, w_vec, line, market_prob, sigma):
+    """Location whose weighted PMF puts ex-push probability ``market_prob`` above ``line``."""
+    target = float(np.clip(float(market_prob), 1e-4, 1.0 - 1e-4))
+    above = support > line + _EPS
+    below = support < line - _EPS
+
+    def conditional(mu):
+        mass = _discretized_normal(support, mu, sigma) * w_vec
+        p_above, p_below = float(mass[above].sum()), float(mass[below].sum())
+        denom = p_above + p_below
+        if denom <= 0:
+            return 0.5
+        return p_above / denom
+
+    return _solve_anchor_location(conditional, target, line, sigma)
 
 
 def solve_spread_location(home_spread, residual_std, market_home_cover_prob=0.5, key_weights=None,
@@ -288,23 +290,10 @@ def solve_spread_location(home_spread, residual_std, market_home_cover_prob=0.5,
         ``float`` location ``mu*``.
     """
     sigma = _validate_std(residual_std)
-    target = float(np.clip(float(market_home_cover_prob), 1e-4, 1.0 - 1e-4))
     support = margin_support(max_margin)
     weights = DEFAULT_KEY_WEIGHTS if key_weights is None else key_weights
     w_vec = _weight_vector(support, weights, True)
-    threshold = -float(home_spread)
-    above = support > threshold + _EPS
-    below = support < threshold - _EPS
-
-    def conditional(mu):
-        mass = _discretized_normal(support, mu, sigma) * w_vec
-        p_home, p_away = float(mass[above].sum()), float(mass[below].sum())
-        denom = p_home + p_away
-        if denom <= 0:
-            return 0.5
-        return p_home / denom
-
-    return _solve_anchor_location(conditional, target, threshold, sigma)
+    return _solve_weighted_location(support, w_vec, -float(home_spread), market_home_cover_prob, sigma)
 
 
 def anchored_spread_cover_probs(pred_margin, home_spread, residual_std, market_home_cover_prob=0.5,
@@ -331,22 +320,9 @@ def solve_total_location(total_line, residual_std, market_over_prob=0.5, integer
                          max_total=DEFAULT_MAX_TOTAL):
     """Normal location whose total PMF has ex-push ``P(over) == market_over_prob``."""
     sigma = _validate_std(residual_std)
-    target = float(np.clip(float(market_over_prob), 1e-4, 1.0 - 1e-4))
     support = total_support(max_total)
     w_vec = _weight_vector(support, integer_weights or {}, False)
-    line = float(total_line)
-    above = support > line + _EPS
-    below = support < line - _EPS
-
-    def conditional(mu):
-        mass = _discretized_normal(support, mu, sigma) * w_vec
-        p_over, p_under = float(mass[above].sum()), float(mass[below].sum())
-        denom = p_over + p_under
-        if denom <= 0:
-            return 0.5
-        return p_over / denom
-
-    return _solve_anchor_location(conditional, target, line, sigma)
+    return _solve_weighted_location(support, w_vec, float(total_line), market_over_prob, sigma)
 
 
 def anchored_total_probs(pred_total, total_line, residual_std, market_over_prob=0.5,
@@ -359,9 +335,6 @@ def anchored_total_probs(pred_total, total_line, residual_std, market_over_prob=
                        max_total=max_total)
 
 
-# ---------------------------------------------------------------------------
-# EV and de-vig
-# ---------------------------------------------------------------------------
 def push_aware_ev(p_win, p_loss, american_odds):
     """Expected profit per 1 unit staked, treating pushes as stake returned.
 
@@ -429,17 +402,11 @@ def devig_two_way(odds_a, odds_b, method="power"):
     if method != "power":
         raise ValueError(f"Unknown devig method: {method!r}")
     try:
-        result = _devig_power(p_a, p_b)
-        if not all(math.isfinite(x) for x in result):
-            raise ArithmeticError("non-finite power devig result")
-        return result
+        return _devig_power(p_a, p_b)
     except (ArithmeticError, OverflowError, ValueError, ZeroDivisionError):
         return _devig_multiplicative(p_a, p_b)
 
 
-# ---------------------------------------------------------------------------
-# Key-number hooks
-# ---------------------------------------------------------------------------
 def classify_key_number_hook(bet_line):
     """Classify a spread from the BETTOR's perspective relative to key numbers.
 
@@ -487,9 +454,6 @@ def key_number_hook_penalty(spread_line, side="home", buffer=NFL_KEY_NUMBER_BAD_
     return float(buffer) * info["severity"] if info["side"] == "bad" else 0.0
 
 
-# ---------------------------------------------------------------------------
-# Fitting from historical residuals
-# ---------------------------------------------------------------------------
 def _clean_pairs(actual, predicted, min_games):
     actual = np.asarray(actual, dtype=float)
     predicted = np.asarray(predicted, dtype=float)

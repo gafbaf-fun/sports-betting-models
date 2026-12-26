@@ -121,14 +121,10 @@ def _decision(prepared, model):
         return "pass", None
     over_price = prepared["over_price"]
     under_price = prepared["under_price"]
-    if over_price is None or under_price is None:
-        return "pass", None
 
     over, under, _ = prepared["probabilities"][model]
     ev_over = over * _american_profit(over_price) - under
     ev_under = under * _american_profit(under_price) - over
-    if not math.isfinite(ev_over) or not math.isfinite(ev_under):
-        return "pass", None
     if ev_over > 0.0 and ev_over >= ev_under:
         return "over", ev_over
     if ev_under > 0.0:
@@ -208,14 +204,8 @@ def _model_metrics(prepared, model):
     return metrics, briers, log_losses, profits
 
 
-def _cluster_key(row):
-    return row["season"], row["week"]
-
-
 def _quantile(values, q):
     """Linear-interpolated quantile of an already-sorted list."""
-    if len(values) == 1:
-        return values[0]
     position = (len(values) - 1) * q
     lower = int(math.floor(position))
     upper = int(math.ceil(position))
@@ -227,8 +217,6 @@ def _quantile(values, q):
 
 def _cluster_bootstrap(values, clusters):
     """Bootstrap the row-weighted mean difference by season-week cluster."""
-    if not values:
-        return None
     sums = {}
     counts = {}
     for value, cluster in zip(values, clusters):
@@ -276,7 +264,7 @@ def compare(rows):
 
     brier_changes = [s - b for s, b in zip(shadow_brier, base_brier)]
     log_loss_changes = [s - b for s, b in zip(shadow_log_loss, base_log_loss)]
-    all_clusters = [_cluster_key(row) for row in prepared]
+    all_clusters = [(row["season"], row["week"]) for row in prepared]
 
     real = [index for index, row in enumerate(prepared) if row["real"]]
     profit_changes = [shadow_profit[index] - base_profit[index] for index in real]

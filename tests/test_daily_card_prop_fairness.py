@@ -1,6 +1,5 @@
 """Focused tests for prop fairness blending, caps, and exclusion diagnostics."""
 
-import math
 import unittest
 from datetime import datetime, timezone
 
@@ -28,6 +27,19 @@ def _prop(player, team, ptype, line, over=-110, under=-110, game_id="espn_1", ho
             "commence_time": tip, "home_team": home, "away_team": away, "alternates": []}
 
 
+def _fake_prop(**kwargs):
+    return {"over_prob": 0.62, "under_prob": 0.38, "predicted_value": 22.0, "method": "fake"}
+
+
+def _score(props, predict_prop, **overrides):
+    return daily_card.score_slate(**{
+        "odds_df": _odds(), "props_df": props, "injuries_by_team": {}, "team_stats": pd.DataFrame(),
+        "player_stats": pd.DataFrame(), "now": NOW,
+        "predict_game_fn": lambda *a, **k: None, "predict_spread_fn": lambda *a, **k: None,
+        "predict_prop_fn": predict_prop, **overrides,
+    })
+
+
 class PropFairnessTests(unittest.TestCase):
     def test_prop_probability_blended_50_50_before_ev_and_ranking(self):
         props = pd.DataFrame([
@@ -41,12 +53,7 @@ class PropFairnessTests(unittest.TestCase):
             p = 0.68 if player_name == "A Player" else 0.60
             return {"over_prob": p, "under_prob": 1 - p, "predicted_value": 21.0, "method": "fake"}
 
-        scored = daily_card.score_slate(
-            odds_df=_odds(), props_df=props, injuries_by_team={}, team_stats=pd.DataFrame(),
-            player_stats=pd.DataFrame(), now=NOW,
-            predict_game_fn=lambda *a, **k: None, predict_spread_fn=lambda *a, **k: None,
-            predict_prop_fn=fake_prop,
-        )
+        scored = _score(props, fake_prop)
         by_sel = {c["selection"]: c for c in scored["candidates"]}
         a = by_sel["A Player Over 20.5 Points"]
         self.assertAlmostEqual(a["raw_model_prob"], 0.68, places=6)
@@ -73,12 +80,7 @@ class PropFairnessTests(unittest.TestCase):
         def fake_prop(**kwargs):
             return {"over_prob": 0.90, "under_prob": 0.10, "predicted_value": 30.0, "method": "fake"}
 
-        scored = daily_card.score_slate(
-            odds_df=_odds(), props_df=props, injuries_by_team={}, team_stats=pd.DataFrame(),
-            player_stats=pd.DataFrame(), now=NOW,
-            predict_game_fn=lambda *a, **k: None, predict_spread_fn=lambda *a, **k: None,
-            predict_prop_fn=fake_prop,
-        )
+        scored = _score(props, fake_prop)
         c = scored["candidates"][0]
         self.assertIsNone(c["novig_market_prob"])
         self.assertTrue(c["fair_price_missing"])
@@ -98,12 +100,7 @@ class PropFairnessTests(unittest.TestCase):
                 return {"over_prob": 0.80, "under_prob": 0.20, "predicted_value": 25.0, "method": "fake"}
             return {"over_prob": 0.58, "under_prob": 0.42, "predicted_value": 22.0, "method": "fake"}
 
-        scored = daily_card.score_slate(
-            odds_df=_odds(), props_df=props, injuries_by_team={}, team_stats=pd.DataFrame(),
-            player_stats=pd.DataFrame(), now=NOW,
-            predict_game_fn=lambda *a, **k: None, predict_spread_fn=lambda *a, **k: None,
-            predict_prop_fn=fake_prop,
-        )
+        scored = _score(props, fake_prop)
         card = daily_card.assemble_card(scored, n_picks=2, min_ev=0.0, max_props=2, now=NOW)
         wild = next(c for c in scored["candidates"] if c["player_name"] == "Wild")
         self.assertTrue(wild["exclude_from_auto"])
@@ -128,12 +125,7 @@ class PropFairnessTests(unittest.TestCase):
             p = 0.75 if player_name == "Risky" else 0.60
             return {"over_prob": p, "under_prob": 1 - p, "predicted_value": 22.0, "method": "fake"}
 
-        scored = daily_card.score_slate(
-            odds_df=_odds(), props_df=props, injuries_by_team={}, team_stats=pd.DataFrame(),
-            player_stats=player_stats, now=NOW,
-            predict_game_fn=lambda *a, **k: None, predict_spread_fn=lambda *a, **k: None,
-            predict_prop_fn=fake_prop,
-        )
+        scored = _score(props, fake_prop, player_stats=player_stats)
         card = daily_card.assemble_card(scored, n_picks=2, min_ev=0.0, max_props=2, now=NOW)
         risky = next(c for c in scored["candidates"] if c["player_name"] == "Risky")
         self.assertTrue(risky["exclude_from_auto"])
@@ -151,18 +143,8 @@ class SelectionCapTests(unittest.TestCase):
             _prop("P3", "ATL", "Rebounds", 6.5),
         ])
 
-        def fake_prop(player_name, **kwargs):
-            return {"over_prob": 0.62, "under_prob": 0.38, "predicted_value": 22.0, "method": "fake"}
-
-        scored = daily_card.score_slate(
-            odds_df=_odds(), props_df=props, injuries_by_team={}, team_stats=pd.DataFrame(),
-            player_stats=pd.DataFrame(), now=NOW,
-            predict_game_fn=lambda *a, **k: None, predict_spread_fn=lambda *a, **k: None,
-            predict_prop_fn=fake_prop,
-        )
+        scored = _score(props, _fake_prop)
         card = daily_card.assemble_card(scored, n_picks=3, min_ev=0.0, now=NOW)
-        prop_picks = [p for p in card["picks"] if p["bet_type"] == "player_prop"]
-        self.assertLessEqual(len(prop_picks), 1)
         # No force-fill: only 3 prop candidates exist but cap is 1, so fewer picks allowed.
         self.assertEqual(len(card["picks"]), 1)
         self.assertEqual(card["settings"]["max_props"], 1)
@@ -171,20 +153,13 @@ class SelectionCapTests(unittest.TestCase):
     def test_separate_team_and_prop_rankings_with_caps(self):
         props = pd.DataFrame([_prop("P1", "ATL", "Points", 20.5)])
 
-        def fake_prop(**kwargs):
-            return {"over_prob": 0.62, "under_prob": 0.38, "predicted_value": 22.0, "method": "fake"}
-
         def fake_game(home, away, team_stats, include_injuries=False, game_date=None):
             return {"home_win_prob": 0.70, "away_win_prob": 0.30, "method": "fake"}
 
         def fake_spread(home, away, point, team_stats, game_date=None):
             return {"home_cover_prob": 0.70, "away_cover_prob": 0.30, "expected_margin": 5.0}
 
-        scored = daily_card.score_slate(
-            odds_df=_odds(), props_df=props, injuries_by_team={}, team_stats=pd.DataFrame(),
-            player_stats=pd.DataFrame(), now=NOW,
-            predict_game_fn=fake_game, predict_spread_fn=fake_spread, predict_prop_fn=fake_prop,
-        )
+        scored = _score(props, _fake_prop, predict_game_fn=fake_game, predict_spread_fn=fake_spread)
         card = daily_card.assemble_card(scored, n_picks=3, min_ev=0.0, max_props=1, max_teams=1, now=NOW)
         self.assertTrue(any(c["bet_type"] == "player_prop" for c in card["prop_ranked"]))
         self.assertTrue(any(c["bet_type"] != "player_prop" for c in card["team_ranked"]))
@@ -201,15 +176,7 @@ class SelectionCapTests(unittest.TestCase):
             _prop("P2", "BOS", "Points", 20.5),
         ])
 
-        def fake_prop(**kwargs):
-            return {"over_prob": 0.62, "under_prob": 0.38, "predicted_value": 22.0, "method": "fake"}
-
-        scored = daily_card.score_slate(
-            odds_df=_odds(), props_df=props, injuries_by_team={}, team_stats=pd.DataFrame(),
-            player_stats=pd.DataFrame(), now=NOW,
-            predict_game_fn=lambda *a, **k: None, predict_spread_fn=lambda *a, **k: None,
-            predict_prop_fn=fake_prop,
-        )
+        scored = _score(props, _fake_prop)
         card_default = daily_card.assemble_card(scored, n_picks=2, min_ev=0.0, max_props=2, now=NOW)
         self.assertEqual(card_default["settings"]["parlay_stake"], 0.0)
         self.assertEqual(card_default["sizing"]["parlay_stake"], 0.0)

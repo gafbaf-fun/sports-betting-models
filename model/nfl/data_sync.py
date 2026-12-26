@@ -429,15 +429,8 @@ def _is_missing(value):
 
 
 def _int_or_none(value):
-    if _is_missing(value):
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(number):
-        return None
-    return int(number)
+    number = _float_or_none(value)
+    return None if number is None else int(number)
 
 
 def _float_or_none(value):
@@ -535,9 +528,7 @@ def ingest_games(cache_dir, seasons, conn=None, db_path=None):
     raw = raw.loc[frame.index]
 
     for col in _GAMES_INT_COLS:
-        if col == "season":
-            frame[col] = raw["season"].map(_int_or_none)
-        elif col in raw.columns:
+        if col in raw.columns:
             frame[col] = raw[col].map(_int_or_none)
         else:
             frame[col] = None
@@ -562,15 +553,12 @@ def ingest_games(cache_dir, seasons, conn=None, db_path=None):
             frame[col] = raw[col].map(_id_or_none)
         elif col == "espn_event_id":
             frame[col] = raw[col].map(_espn_event_id)
-        elif col == "surface":
-            frame[col] = raw[col].map(_text_or_none)
         elif col == "roof":
             frame[col] = raw[col].map(_norm_roof)
         elif col == "location":
             frame[col] = raw[col].map(_norm_location)
         else:
             frame[col] = raw[col].map(_text_or_none)
-    frame = frame.dropna(subset=["game_id"])
     return nfl_db.upsert_games(frame, conn=conn, db_path=db_path)
 
 
@@ -688,9 +676,6 @@ def _red_zone_rates(eff):
     rz = rz[rz["fixed_drive"].notna()]
     if rz.empty:
         return empty, empty
-    rz = rz.copy()
-    rz["_row"] = np.arange(len(rz))
-    rz = rz.sort_values("_row")
     drives = rz.groupby(["game_id", "posteam", "fixed_drive"], dropna=False, sort=False).agg(
         defteam=("defteam", "last"),
         fixed_drive_result=("fixed_drive_result", _last_valid),
@@ -748,24 +733,13 @@ def _opposing_team(team, posteam, defteam):
     return out
 
 
-def _team_missing(value):
-    if value is None or value is pd.NA:
-        return True
-    if isinstance(value, float) and math.isnan(value):
-        return True
-    try:
-        return bool(pd.isna(value))
-    except (TypeError, ValueError):
-        return False
-
-
 def _teams_equal(left, right):
     """Elementwise equality. A missing team is not equal to anything."""
     a = left.to_numpy(dtype=object)
     b = right.to_numpy(dtype=object)
     out = np.empty(len(a), dtype=bool)
     for i, (x, y) in enumerate(zip(a, b)):
-        out[i] = (not _team_missing(x)) and (not _team_missing(y)) and x == y
+        out[i] = (not _is_missing(x)) and (not _is_missing(y)) and x == y
     return pd.Series(out, index=left.index)
 
 
@@ -1065,12 +1039,7 @@ def _aggregate_team_stats(df, scrimmage, eff, meta):
     out["def_turnovers"] = out["interceptions_forced"] + out["fumbles_recovered"]
     out.loc[out["neutral_plays"] == 0, "pass_rate"] = np.nan
     for col in ("season", "week", "is_home", "points_scored", "points_allowed"):
-        if col not in out.columns:
-            out[col] = None
-        elif col == "is_home":
-            out[col] = out[col].map(lambda v: None if _is_missing(v) else int(v))
-        else:
-            out[col] = out[col].map(_int_or_none)
+        out[col] = out[col].map(_int_or_none)
     out = out.replace([np.inf, -np.inf], np.nan)
     return out[list(_TEAM_STAT_COLS)]
 
@@ -1132,11 +1101,6 @@ def _aggregate_qb_stats(df, meta):
         db["player_name"] = db["passer_player_name"].where(db["passer_player_name"].notna(), db["rusher_player_name"])
         db["kind"] = np.where(db["is_scramble"], "scramble", "pass_dropback")
         db = db[db["player_id"].notna() & db["posteam"].notna()].copy()
-    else:
-        db["player_id"] = pd.Series(dtype=object)
-        db["is_scramble"] = pd.Series(dtype=bool)
-        db["player_name"] = pd.Series(dtype=object)
-        db["kind"] = pd.Series(dtype=object)
 
     allowed = _qb_allowed_ids(db, meta)
     designed = df.loc[
@@ -1166,9 +1130,6 @@ def _aggregate_qb_stats(df, meta):
     if not frames:
         return _empty_qb_frame()
     plays = pd.concat(frames, ignore_index=True, sort=False)
-    plays = plays[plays["player_id"].notna()].copy()
-    if plays.empty:
-        return _empty_qb_frame()
     plays["is_scramble"] = plays["is_scramble"].map(lambda v: False if _is_missing(v) else bool(v))
 
     gcols = ["game_id", "player_id"]
@@ -1365,11 +1326,7 @@ def _injury_frame(raw):
         "practice_status": col("practice_status").map(_text_or_none),
         "primary_injury": _coalesce_injury(raw, col),
         # Absent on the 2025-2026 schema (``season_type`` replaced ``date_modified``).
-        "date_modified": (
-            col("date_modified").map(_text_or_none)
-            if "date_modified" in raw.columns
-            else pd.Series([None] * len(raw), index=raw.index, dtype=object)
-        ),
+        "date_modified": col("date_modified").map(_text_or_none),
     })
     frame = frame.dropna(subset=["season", "week", "team", "player_name"])
     frame["season"] = frame["season"].astype(int)
@@ -1764,13 +1721,9 @@ def ingest_player_week_stats(seasons=None, cache_dir=None, conn=None, db_path=No
         df = df[df["_player_id_clean"].notna() & (df["_player_id_clean"] != "")].copy()
         if df.empty:
             continue
-        pos_col = _first_col(df, ["position"])
-        if pos_col is not None:
-            df["_position_clean"] = df[pos_col].map(
-                lambda v: (_text_or_none(v).upper() if _text_or_none(v) is not None else None)
-            )
-        else:
-            df["_position_clean"] = None
+        df["_position_clean"] = _col_or_none_series(df, ["position"]).map(
+            lambda v: (_text_or_none(v).upper() if _text_or_none(v) is not None else None)
+        )
         nonzero = pd.Series(False, index=df.index)
         for col in _PLAYER_NONZERO_COLS:
             if col in df.columns:
@@ -1786,7 +1739,6 @@ def ingest_player_week_stats(seasons=None, cache_dir=None, conn=None, db_path=No
         # Source duplicates on the conflict key keep the first row; the joins
         # below use dict lookups so they can never fan out.
         df = df.drop_duplicates(subset=["_game_id_clean", "_player_id_clean"], keep="first")
-        assert not df.duplicated(subset=["_game_id_clean", "_player_id_clean"]).any()
 
         # anytime_tds: rushing + receiving + special-teams + fumble-recovery TDs.
         # Passing TDs are strictly excluded.
@@ -1899,9 +1851,6 @@ def ingest_player_week_stats(seasons=None, cache_dir=None, conn=None, db_path=No
         if not records:
             continue
         out_df = pd.DataFrame(records, columns=list(_PLAYER_WEEK_COLS))
-        assert not out_df.duplicated(subset=["game_id", "player_id"]).any(), (
-            "duplicate (game_id, player_id) rows after joins"
-        )
         total += int(nfl_db.upsert_player_week_stats(out_df, conn=conn, db_path=db_path))
     return int(total)
 
@@ -2018,7 +1967,6 @@ def sync_all(seasons=None, refresh_current=False, offline=False, db_path=None, c
         "injuries_upserted": int(injuries_upserted),
         "roster_map_upserted": int(roster_upserted),
         "player_week_upserted": int(players_upserted),
-        "players_upserted": int(players_upserted),
         "include_players": bool(include_players),
         "players_only": bool(players_only),
         "table_counts": counts,

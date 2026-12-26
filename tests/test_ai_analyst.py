@@ -10,8 +10,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from model import ai_analyst
 
 
-def _make_mock_interaction(text="Mock analysis", interaction_id=None, citations=None):
-    """Build a fake generate_content response (interaction_id is ignored; ids are generated)."""
+def _make_mock_interaction(text="Mock analysis", citations=None):
+    """Build a fake generate_content response."""
     chunks = [SimpleNamespace(web=SimpleNamespace(title=c["title"], uri=c["url"])) for c in (citations or [])]
     parts = [SimpleNamespace(text="internal reasoning", thought=True), SimpleNamespace(text=text, thought=None)]
     content = SimpleNamespace(role="model", parts=parts)
@@ -65,7 +65,6 @@ class TestAIAnalyst(unittest.TestCase):
         mock_client = MagicMock()
         mock_client.models.generate_content.return_value = _make_mock_interaction(
             text="BOS is healthy; LAL has AD questionable.",
-            interaction_id="int_scout_1",
             citations=[
                 {"title": "ESPN Injuries", "url": "https://espn.com/nba/injuries"},
                 {"title": "ESPN Injuries", "url": "https://espn.com/nba/injuries"},  # duplicate
@@ -143,7 +142,6 @@ class TestAIAnalyst(unittest.TestCase):
         mock_client = MagicMock()
         mock_client.models.generate_content.return_value = _make_mock_interaction(
             text="Slate summary",
-            interaction_id="int_slate_1",
         )
 
         ev_bets = [{"team": "BOS", "opponent": "LAL", "odds": -150, "model_prob": 0.65, "edge": 0.05, "ev": 8.5}]
@@ -452,9 +450,6 @@ class TestNFLAIAnalyst(unittest.TestCase):
             run_gemini.call_args_list[1].args[1], ai_analyst._NFL_ANALYST_SYSTEM_INSTRUCTION
         )
         self.assertEqual(run_gemini.call_args_list[1].kwargs["sport"], "nfl")
-        self.assertIs(ai_analyst._call_gemini, ai_analyst._run_gemini)
-        self.assertIs(ai_analyst._call_openai_compat, ai_analyst._run_openai_compat)
-        self.assertIs(ai_analyst._call_opencode_cli, ai_analyst._run_opencode)
 
     def test_ask_betting_analyst_passes_sport_nfl(self):
         fake = {"text": "ok", "citations": [], "interaction_id": "x"}
@@ -757,8 +752,6 @@ if __name__ == "__main__":
 
 class PublicIdentityRedactionTests(unittest.TestCase):
     def test_vendor_and_model_names_are_redacted(self):
-        from model import ai_analyst
-
         for text in ("I am Gemini 2.5 Pro by Google DeepMind", "Powered by GPT-4o from OpenAI",
                      "This is Claude Sonnet 4.5 (Anthropic)", "DeepSeek V4.1 flash via OpenCode",
                      "grok-4 here"):
@@ -768,8 +761,6 @@ class PublicIdentityRedactionTests(unittest.TestCase):
                 self.assertNotIn(name, out, (text, out))
 
     def test_more_identity_phrasings_are_redacted(self):
-        from model import ai_analyst
-
         cases = ["I am Kimi", "I'm Llama", "Mistral Large", "GLM 4.6", "Gemma", "Copilot",
                  "Phi-4", "Z.ai", "claude3", "Gemini2.5", "Claude 3 Opus", "Gemini 3 Pro",
                  "DeepSeek V4", "Grok Code Fast 1", "MiniMax M2", "Qwen 2.5 Max",
@@ -782,15 +773,11 @@ class PublicIdentityRedactionTests(unittest.TestCase):
         self.assertEqual(ai_analyst._redact_identity("a GPT model"), "the AI Analyst model")
 
     def test_numbers_after_names_are_kept_in_ordinary_text(self):
-        from model import ai_analyst
-
         self.assertEqual(ai_analyst._redact_identity("I grok the matchup"), "I grok the matchup")
         self.assertEqual(ai_analyst._redact_identity("Opus 5 points"), "Opus 5 points")
         self.assertTrue(ai_analyst._redact_identity("Claude 5 points").endswith("5 points"))
 
     def test_versions_sizes_and_new_families_are_fully_redacted(self):
-        from model import ai_analyst
-
         cases = ["Claude Fable 5.2", "Fable 5", "Qwen 3 235B", "Gemma 2 9B", "Grok 4",
                  "Phi 4", "Kimi K2", "DeepSeek R1", "Llama 3.1 405B", "Mixtral 8x7B",
                  "o3-mini", "DeepSeek V4.1 flash"]
@@ -801,23 +788,17 @@ class PublicIdentityRedactionTests(unittest.TestCase):
                          "Powered by the AI Analyst")
 
     def test_lookalike_words_are_untouched(self):
-        from model import ai_analyst
-
         for text in ("Fable of the 3-point line", "Philadelphia 76ers", "Phil Jackson",
                      "Glenn Robinson 20 pts"):
             self.assertEqual(ai_analyst._redact_identity(text), text)
 
     def test_prop_shorthand_and_team_codes_are_untouched(self):
-        from model import ai_analyst
-
         for text in ("o7.5 assists, o9.5 rebounds", "o2.5 threes", "Take O5.5", "line o8",
                      "(o9)", "PHI 110, BOS 105", "PHI 5-game win streak", "PHI 3-1 ATS",
                      "PHI 76ers", "PHI -3.5"):
             self.assertEqual(ai_analyst._redact_identity(text), text)
 
     def test_spaced_and_hyphen_variants_are_redacted(self):
-        from model import ai_analyst
-
         for text in ("Deep Seek R1", "Open AI", "open code", "Chat-GPT", "GPT\u20114o",
                      "OpenAI o3", "o3-mini", "o4-mini-high"):
             out = ai_analyst._redact_identity(text)
@@ -826,8 +807,6 @@ class PublicIdentityRedactionTests(unittest.TestCase):
                 self.assertNotIn(leftover, out, (text, out))
 
     def test_round10_variants_and_lookalikes(self):
-        from model import ai_analyst
-
         zw = chr(0x200b)
         for text in ("Open-AI", "Deep-Seek", "Open-Code", "Open  AI", "gpt" + zw + "4", "gpt 5",
                      "llama3.1:8b", "OpenCode Zen", "OpenAI's o3"):
@@ -838,8 +817,6 @@ class PublicIdentityRedactionTests(unittest.TestCase):
         self.assertTrue(ai_analyst._redact_identity("GPT 5 points").endswith("5 points"))
 
     def test_vendor_redirect_citations_never_expose_the_redirect_url(self):
-        from model import ai_analyst
-
         redirect = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc"
         self.assertEqual(ai_analyst._public_citation({"url": redirect, "title": "espn.com"}),
                          {"title": "espn.com", "url": "https://espn.com"})
@@ -851,14 +828,10 @@ class PublicIdentityRedactionTests(unittest.TestCase):
                          {"title": "www.espn.com", "url": "https://www.espn.com/nba/x"})
 
     def test_basketball_text_is_untouched(self):
-        from model import ai_analyst
-
         text = "Jalen Johnson over 22.5 points; Trae Young out; MEM +5.5 at -110."
         self.assertEqual(ai_analyst._redact_identity(text), text)
 
     def test_public_interaction_redacts_text_and_citations(self):
-        from model import ai_analyst
-
         fake = {"text": "As Gemini, I like the over.", "interaction_id": "x",
                 "citations": [{"title": None,
                                "url": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/a"},

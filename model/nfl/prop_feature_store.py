@@ -4,7 +4,7 @@ Point-in-time NFL player-prop feature store (2020-present).
 Every ``(season, week)`` batch is featurized from state built ONLY from
 strictly earlier ``(season, week)`` batches, then that week's player / team
 results are applied to the state.  Training replay and live serving share
-the exact same ``_featurize_player`` code path, so train/serve parity is
+the exact same ``_featurize_player_with_eligibility`` code path, so parity is
 exact (0.0 max abs diff when the server state is fit through the week
 before the target week).
 
@@ -30,7 +30,6 @@ import os
 import re
 import sqlite3
 import sys
-import unicodedata
 
 import pandas as pd
 
@@ -45,17 +44,8 @@ from model.nfl.config import (  # noqa: E402
     normalize_nfl_team_abbrev,
 )
 
-try:  # canonical prop-type strings live in espn_props; fall back gracefully.
-    from model.nfl.espn_props import NFL_PROP_TYPES  # noqa: E402
-except Exception:  # pragma: no cover - espn_props is importable in practice
-    NFL_PROP_TYPES = (
-        "Passing Yards",
-        "Rushing Yards",
-        "Receiving Yards",
-        "Receptions",
-        "Anytime TD",
-        "Passing TDs",
-    )
+from model.nfl.data_sync import normalize_nfl_player_name  # noqa: E402
+from model.nfl.espn_props import NFL_PROP_TYPES  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Canonical feature list (all finite floats, no market-odds inputs beyond the
@@ -111,8 +101,6 @@ NFL_PROP_FEATURES = [
     "player_is_questionable", "teammate_target_share_out",
     "teammate_carry_share_out", "team_prev_qb_out",
 ]
-
-PROP_FEATURES = NFL_PROP_FEATURES  # alias
 
 _CONTEXT_FEATURES = [
     "is_qb", "is_rb", "is_wr", "is_te", "is_starting_qb",
@@ -187,7 +175,6 @@ PROP_FEATURE_COLUMNS = {
     "Anytime TD": _scoped(_CONTEXT_FEATURES, _SCORING_FEATURES),
     "Passing TDs": _scoped(_CONTEXT_FEATURES, _PASSING_FEATURES),
 }
-NFL_PROP_FEATURE_COLUMNS = PROP_FEATURE_COLUMNS  # alias
 # Key the mappings by the canonical imported prop types (identical strings).
 PROP_FEATURE_COLUMNS = {
     prop_type: PROP_FEATURE_COLUMNS[prop_type] for prop_type in NFL_PROP_TYPES
@@ -247,7 +234,6 @@ TEAM_SACK_RATE_DEFAULT = 0.065
 _INDOOR_ROOFS = {"dome", "closed"}
 _OUTDOOR_ROOFS = {"outdoors", "open"}
 _OFFENSIVE_RAW_POSITIONS = {"QB", "RB", "WR", "TE", "FB"}
-_NAME_SUFFIXES = {"jr", "sr", "ii", "iii", "iv", "v"}
 
 # (feature_name, base_metric_key, span)  alpha = 2 / (span + 1)
 EWMA_SPECS = [
@@ -542,12 +528,7 @@ def _normalize_name(name):
     cached = _NAME_CACHE.get(name)
     if cached is not None:
         return cached
-    text = unicodedata.normalize("NFKD", name)
-    text = text.encode("ascii", "ignore").decode("ascii").lower()
-    tokens = re.findall(r"[a-z0-9]+", text)
-    while tokens and tokens[-1] in _NAME_SUFFIXES:
-        tokens.pop()
-    result = "".join(tokens)
+    result = normalize_nfl_player_name(name)
     _NAME_CACHE[name] = result
     return result
 
@@ -566,8 +547,6 @@ def _position_bucket(position):
     for prefix in ("QB", "RB", "WR", "TE"):
         if key.startswith(prefix):
             return prefix
-    if key in ("HB", "FB", "TB"):
-        return "RB"
     return key
 
 
@@ -612,13 +591,6 @@ def _std(values):
     mean = sum(vals) / len(vals)
     var = sum((v - mean) ** 2 for v in vals) / len(vals)  # population std
     return math.sqrt(var)
-
-
-class _FeatureDict(dict):
-    """Feature dict that also carries its pre-game eligibility mapping."""
-
-    eligibility = None
-    elig = None
 
 
 def _resolve_db_path(db_path):
@@ -728,12 +700,11 @@ def _new_player_state(player_id):
         "receiving_yards_hist": [],
         "receptions_hist": [],
         "anytime_binary_sum": 0.0,
-        "anytime_count_sum": 0.0,
     }
 
 
 def _new_bucket_state():
-    return {"ewma": {}, "counts": {}, "n": 0}
+    return {"ewma": {}, "counts": {}}
 
 
 # ---------------------------------------------------------------------------
@@ -912,14 +883,13 @@ class NFLPropFeatureEngine:
                         }
                         team = row.get("_team_norm")
                         opponent = row.get("_opponent_norm")
-                        features = self._featurize_player(
+                        features, elig = self._featurize_player_with_eligibility(
                             row["player_id"], team, opponent, game_meta,
                             position=row.get("_position_raw"),
                             injuries_override=None, weather_override=None,
                             _row_player_name=row.get("player_display_name") or row.get("player_name"),
                             _row_espn_id=row.get("espn_id"),
                         )
-                        elig = features.eligibility
                         out = {}
                         for col in META_COLUMNS:
                             out[col] = self._meta_value(col, row, game)
@@ -1062,11 +1032,11 @@ class NFLPropFeatureEngine:
     # -- recording one week (after featurization) ---------------------------
     def _apply_offseason_shrinkage(self, state, bucket, gap):
         keep = OFFSEASON_KEEP ** max(1, int(gap))
-        for name, values in (("ewma", state["ewma"]),):
-            for feature, raw in list(values.items()):
-                metric = _FEATURE_METRIC.get(feature) or _INTERNAL_METRIC.get(feature)
-                prior = self._position_prior(bucket, metric) if metric else 0.0
-                values[feature] = keep * float(raw) + (1.0 - keep) * float(prior)
+        values = state["ewma"]
+        for feature, raw in list(values.items()):
+            metric = _FEATURE_METRIC.get(feature) or _INTERNAL_METRIC.get(feature)
+            prior = self._position_prior(bucket, metric) if metric else 0.0
+            values[feature] = keep * float(raw) + (1.0 - keep) * float(prior)
 
     def _record_week(self, season, week):
         player_rows = [
@@ -1117,7 +1087,6 @@ class NFLPropFeatureEngine:
             state["receiving_yards_hist"].append(metrics["receiving_yards"])
             state["receptions_hist"].append(metrics["receptions"])
             state["anytime_binary_sum"] += metrics["anytime_td_binary"]
-            state["anytime_count_sum"] += metrics["anytime_tds"]
             state["games"] += 1
             state["season_games"][int(season)] = state["season_games"].get(int(season), 0) + 1
             team_norm = row.get("_team_norm")
@@ -1163,7 +1132,6 @@ class NFLPropFeatureEngine:
                     continue
                 state["ewma"][metric] = _ewma_update(state["ewma"].get(metric), value, 5)
                 state["counts"][metric] = state["counts"].get(metric, 0) + 1
-            state["n"] += 1
 
         # Opponent position-allowed groups (one observation per game).
         groups = {}
@@ -1194,7 +1162,6 @@ class NFLPropFeatureEngine:
                 state["counts"][metric] = state["counts"].get(metric, 0) + 1
                 self._opp_allowed_sums[bucket][metric] += float(value)
                 self._opp_allowed_counts[bucket][metric] += 1.0
-            state["n"] += 1
 
         # Last starting QBs (pre-game schedule ids of completed games).
         for game in games:
@@ -1240,18 +1207,7 @@ class NFLPropFeatureEngine:
     def _position_prior(self, bucket, metric):
         if metric is None:
             return 0.0
-        values = self._bucket_prior_values(bucket)
-        value = values.get(metric)
-        if value is not None:
-            return float(value)
-        if bucket is not None:
-            count = self._pos_prior_counts.get(bucket, {}).get(metric, 0.0)
-            if count > 0:
-                return float(self._pos_prior_sums[bucket][metric] / count)
-            defaults = _DEFAULT_POSITION_PRIORS.get(bucket)
-            if defaults is not None and metric in defaults:
-                return float(defaults[metric])
-        return float(_GENERIC_PRIOR.get(metric, 0.0))
+        return self._bucket_prior_values(bucket).get(metric, 0.0)
 
     def _shrunk(self, raw, prior, n_obs):
         if n_obs is None or int(n_obs) < MIN_GAMES_SHRINK:
@@ -1446,10 +1402,6 @@ class NFLPropFeatureEngine:
         if not norm or not player_id:
             return
         candidates = self._player_by_norm_name.setdefault(norm, [])
-        # Back-compat: a legacy scalar value is promoted to a list.
-        if not isinstance(candidates, list):
-            candidates = [candidates]
-            self._player_by_norm_name[norm] = candidates
         if player_id not in candidates:
             candidates.append(player_id)
 
@@ -1465,7 +1417,7 @@ class NFLPropFeatureEngine:
         raw = self._player_by_norm_name.get(norm)
         if raw is None:
             return None
-        candidates = list(raw) if isinstance(raw, (list, tuple)) else [raw]
+        candidates = list(raw)
         if not candidates:
             return None
         if len(candidates) == 1:
@@ -1581,7 +1533,6 @@ class NFLPropFeatureEngine:
             "canonical_id": canonical,
             "norm_name": _normalize_name(name),
             "espn_id": espn,
-            "raw_id": pid,
         }
 
     def _injury_context(self, team, season, week, injuries_override):
@@ -1874,20 +1825,6 @@ class NFLPropFeatureEngine:
         }
 
     # -- core featurization (shared train/serve) --------------------------------
-    def _featurize_player(self, player_id, team, opponent, game_meta,
-                          position=None, injuries_override=None, weather_override=None,
-                          _row_player_name=None, _row_espn_id=None):
-        features, elig = self._featurize_player_with_eligibility(
-            player_id, team, opponent, game_meta,
-            position=position, injuries_override=injuries_override,
-            weather_override=weather_override,
-            _row_player_name=_row_player_name, _row_espn_id=_row_espn_id,
-        )
-        out = _FeatureDict(features)
-        out.eligibility = elig
-        out.elig = elig
-        return out
-
     def _featurize_player_with_eligibility(
         self, player_id, team, opponent, game_meta,
         position=None, injuries_override=None, weather_override=None,
@@ -2125,11 +2062,11 @@ class NFLPropFeatureEngine:
                                    position=None, injuries_override=None,
                                    weather_override=None):
         """Features for one player prop. Same code path as training; no mutation."""
-        return self._featurize_player(
+        return self._featurize_player_with_eligibility(
             player_id, team, opponent, game_meta,
             position=position, injuries_override=injuries_override,
             weather_override=weather_override,
-        )
+        )[0]
 
     def build_slate_prop_features(self, props_df, game_meta_by_id=None,
                                   injuries_by_team=None, weather_by_game=None):

@@ -122,11 +122,8 @@ def check_and_retrain():
     except Exception as e:
         print(f"  Error during retraining: {e}")
         return False
-    if not isinstance(res, dict):
-        print(f"  Retraining skipped: unexpected training result {res!r}")
-        return False
     tm = res.get("team_model") if isinstance(res.get("team_model"), dict) else {}
-    decision = res.get("decision") or res.get("outcome")
+    decision = res.get("decision")
     if tm.get("trained") or decision == "promote":
         cv = tm.get("cv_accuracy")
         cv_text = (
@@ -135,8 +132,6 @@ def check_and_retrain():
             else "N/A"
         )
         backup = res.get("backup")
-        if not backup and isinstance(res.get("promotion_gate"), dict):
-            backup = res["promotion_gate"].get("backup")
         suffix = f" | Backup: {backup}" if backup else ""
         label = f" ({decision})" if decision else ""
         print(
@@ -144,13 +139,7 @@ def check_and_retrain():
             f"| CV Acc: {cv_text}{suffix}"
         )
         return True
-    reasons = res.get("errors") or res.get("reasons") or []
-    if not reasons and isinstance(res.get("promotion_gate"), dict):
-        reasons = res["promotion_gate"].get("reasons") or []
-    if isinstance(reasons, (list, tuple)):
-        reason_text = ", ".join(str(r) for r in reasons) or "unknown"
-    else:
-        reason_text = str(reasons)
+    reason_text = ", ".join(str(r) for r in res["errors"]) or "unknown"
     prefix = f"[{decision}] " if decision else ""
     print(f"  Retraining skipped: {prefix}{reason_text}")
     return False

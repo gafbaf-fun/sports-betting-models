@@ -19,7 +19,7 @@ import pytz
 import streamlit as st
 
 from dashboard.prefs import DEFAULT_NFL_PREFS, load_sport_prefs, save_sport_prefs
-from model.nfl.config import normalize_nfl_team_abbrev
+from model.nfl.config import is_divisional_matchup, normalize_nfl_team_abbrev
 from model import daily_bet_tracker
 from model.nfl.prop_card import (
     NFL_SCORED_PROPS_PATH,
@@ -67,12 +67,6 @@ def _clean_display_text(value):
         return ""
     if isinstance(value, float) and math.isnan(value):
         return ""
-    if isinstance(value, (str, int, float, bool)):
-        try:
-            if pd.isna(value):
-                return ""
-        except Exception:
-            pass
     text = str(value).strip()
     if text.lower() in {"nan", "<na>", "nat"}:
         return ""
@@ -232,24 +226,6 @@ def format_qb_warning_badges(qb_flags):
         for _, _, side, status in sorted(ranked):
             _add(side, status)
         return found
-
-    items = list(qb_flags) if isinstance(qb_flags, (list, tuple)) else [qb_flags]
-    for item in items:
-        if isinstance(item, dict):
-            for badge in format_qb_warning_badges(item):
-                if badge not in found:
-                    found.append(badge)
-            continue
-        status = _qb_status_from_value(item) or _qb_status_from_key(item)
-        text = str(item or "").strip()
-        if status and text.lower() in {s.lower() for _, s in _QB_STATUS_ORDER}:
-            _add("", status)
-        elif status and text and text.lower() not in _HEALTHY_QB:
-            if text not in found:
-                found.append(text if "qb" in text.lower() else f"QB {status}")
-        elif text and text.lower() not in _HEALTHY_QB and status:
-            if text not in found:
-                found.append(text)
     return found
 
 
@@ -394,21 +370,10 @@ def build_nfl_scout_context(game):
     signal_b = _as_dict(game.get("signal_b"))
     odds = _as_dict(game.get("odds"))
     home_ev = _quote_ev(game, "moneyline", "home")
-    if home_ev is None:
-        home_ev = game.get("home_ev")
     away_ev = _quote_ev(game, "moneyline", "away")
-    if away_ev is None:
-        away_ev = game.get("away_ev")
     spread_side, spread_ev = _consensus_side_ev(game, "spread", ("home", "away"))
-    if spread_ev is None:
-        spread_ev = game.get("spread_ev")
-        spread_side = spread_side or game.get("spread_ev_side")
     over_ev = _quote_ev(game, "total", "over")
-    if over_ev is None:
-        over_ev = game.get("over_ev")
     under_ev = _quote_ev(game, "total", "under")
-    if under_ev is None:
-        under_ev = game.get("under_ev")
     qb_ctx = _as_dict(game.get("qb_context"))
     spread_point = odds.get("spread_line", game.get("spread_point"))
     return {
@@ -913,14 +878,7 @@ def render_nfl_card_page(render_account_card_fn):
             st.error("No NFL slate is available.")
             return
 
-        slate_ts = str(scored.get("generated_at") or "")
-        try:
-            stamp = datetime.fromisoformat(slate_ts.replace("Z", "+00:00"))
-            if stamp.tzinfo is not None:
-                stamp = stamp.astimezone(_ET)
-            slate_ts = stamp.strftime("%I:%M %p ET").lstrip("0")
-        except ValueError:
-            pass
+        slate_ts = _format_prop_timestamp(scored.get("generated_at"))
         st.caption(
             f"Slate scored at {slate_ts} · {scored.get('source', '')}"
             + (" · saved slate (press Refresh to rescan live odds)" if src_mode == "saved" else "")
@@ -1063,27 +1021,13 @@ def _fair_line(game, market):
     signal_a = _as_dict(game.get("signal_a"))
     signal_b = _as_dict(game.get("signal_b"))
     if market == "spread":
-        return f"Fair margin A {_fmt_signed(signal_a.get('pred_margin'))} · B {_fmt_signed(signal_b.get('pred_margin'))}"
+        return f"Fair margin A {_acc_fmt(signal_a.get('pred_margin'), 1, signed=True)} · B {_acc_fmt(signal_b.get('pred_margin'), 1, signed=True)}"
     if market == "total":
-        return f"Fair total A {_fmt_num(signal_a.get('pred_total'))} · B {_fmt_num(signal_b.get('pred_total'))}"
+        return f"Fair total A {_acc_fmt(signal_a.get('pred_total'), 1)} · B {_acc_fmt(signal_b.get('pred_total'), 1)}"
     return (
         f"Win prob A {_prob_text(signal_a.get('home_win_prob'))} home · "
         f"B {_prob_text(signal_b.get('home_win_prob'))} home"
     )
-
-
-def _fmt_signed(value):
-    number = _optional_float(value)
-    if number is None:
-        return "—"
-    return f"{number:+.1f}"
-
-
-def _fmt_num(value):
-    number = _optional_float(value)
-    if number is None:
-        return "—"
-    return f"{number:.1f}"
 
 
 def _render_market_column(game, market, title):
@@ -1114,14 +1058,6 @@ def _render_market_column(game, market, title):
         )
 
 
-def _divisional(home, away):
-    try:
-        from model.nfl.config import is_divisional_matchup
-        return bool(is_divisional_matchup(home, away))
-    except Exception:
-        return False
-
-
 def _render_game_card(game, index, markets):
     home, away = game.get("home_team"), game.get("away_team")
     tags = [format_nfl_weather_badge(game)]
@@ -1129,7 +1065,7 @@ def _render_game_card(game, index, markets):
         tags.append(pill(warning, "warn"))
     if game.get("neutral_site"):
         tags.append(pill("Neutral", "info"))
-    if home and away and _divisional(home, away):
+    if home and away and is_divisional_matchup(home, away):
         tags.append(pill("Divisional", "info"))
     if str(game.get("status") or "") == "live":
         tags.append(pill("LIVE", "live"))
@@ -1174,12 +1110,12 @@ def _render_game_card(game, index, markets):
                 st.caption(f"{title} consensus {passed} ({gate.get('side') or '—'}): {reasons}")
 
 
-def _consensus_candidates(scored, scope, market_filter):
+def _consensus_candidates(scored, scope, market_filter, consensus_only=True):
     rows = []
     for candidate in scored.get("candidates") or []:
         if not isinstance(candidate, dict):
             continue
-        if not candidate.get("consensus_passed") or not _positive_ev(candidate):
+        if (consensus_only and not candidate.get("consensus_passed")) or not _positive_ev(candidate):
             continue
         if market_filter != "all" and candidate.get("bet_type") != market_filter:
             continue
@@ -1188,20 +1124,6 @@ def _consensus_candidates(scored, scope, market_filter):
         rows.append(candidate)
     rows.sort(key=lambda c: _optional_float(c.get("ev_b")) or float("-inf"), reverse=True)
     return rows
-
-
-def _lean_candidates(scored, scope, market_filter):
-    rows = []
-    for candidate in scored.get("candidates") or []:
-        if not isinstance(candidate, dict) or not _positive_ev(candidate):
-            continue
-        if market_filter != "all" and candidate.get("bet_type") != market_filter:
-            continue
-        if not _in_team_scope(candidate, scope):
-            continue
-        rows.append(candidate)
-    rows.sort(key=lambda c: _optional_float(c.get("ev_b")) or float("-inf"), reverse=True)
-    return rows[:5]
 
 
 def render_nfl_team_bets_page(show_bet_dialog_fn):
@@ -1272,7 +1194,7 @@ def render_nfl_team_bets_page(show_bet_dialog_fn):
         else:
             section("Top Model Leans (Diagnostic)")
             st.caption("No side cleared the Dual-Signal consensus gate.")
-            shown = _lean_candidates(scored, scope, market_filter)
+            shown = _consensus_candidates(scored, scope, market_filter, consensus_only=False)[:5]
         if not shown:
             st.info("No plays to show for this filter.")
         games_by_id = {g.get("game_id"): g for g in games}
@@ -1307,7 +1229,6 @@ _PROP_HEALTHY_INJURY = {"", "active", "healthy", "probable", "none", "ok", "fals
 
 
 def _prop_ev_value(row):
-    row = _as_dict(row)
     for key in ("ev", "model_ev", "best_ev"):
         number = _optional_float(row.get(key))
         if number is not None:
@@ -1324,7 +1245,6 @@ def _prop_ev_value(row):
 
 
 def _prop_side(row):
-    row = _as_dict(row)
     side = str(row.get("side") or row.get("best_side") or "").strip().lower()
     if side in ("over", "under"):
         return side
@@ -1338,14 +1258,9 @@ def _prop_side(row):
 
 
 def _prop_prob_value(row):
-    row = _as_dict(row)
     side = _prop_side(row)
-    if side == "over":
-        prob = _optional_float(row.get("p_over"))
-        if prob is not None:
-            return prob
-    elif side == "under":
-        prob = _optional_float(row.get("p_under"))
+    if side:
+        prob = _optional_float(row.get(f"p_{side}"))
         if prob is not None:
             return prob
     prob = _optional_float(row.get("model_prob"))
@@ -1355,14 +1270,9 @@ def _prop_prob_value(row):
 
 
 def _prop_fair_odds(row):
-    row = _as_dict(row)
     side = _prop_side(row)
-    if side == "over":
-        fair = _optional_float(row.get("fair_over_odds"))
-        if fair is not None:
-            return fair
-    elif side == "under":
-        fair = _optional_float(row.get("fair_under_odds"))
+    if side:
+        fair = _optional_float(row.get(f"fair_{side}_odds"))
         if fair is not None:
             return fair
     fair = _optional_float(row.get("fair_odds"))
@@ -1372,7 +1282,6 @@ def _prop_fair_odds(row):
 
 
 def _prop_is_over_only(row):
-    row = _as_dict(row)
     return bool(row.get("over_only")) or str(row.get("prop_type") or "") == "Anytime TD"
 
 
@@ -1382,7 +1291,6 @@ def _prop_threshold_odds(row, side=None):
     Over-only markets (e.g. Anytime TD) have no Under to bet, so the Under
     threshold the predictor still emits is never shown.
     """
-    row = _as_dict(row)
     side = str(side or _prop_side(row) or "").strip().lower()
     if side not in ("over", "under"):
         return None
@@ -1404,7 +1312,6 @@ def _prop_threshold_text(row, side=None):
 
 def _prop_thresholds_text(row):
     """Both-sides threshold text (each missing side omitted), or ``""``."""
-    row = _as_dict(row)
     parts = []
     for side in ("over", "under"):
         text = _prop_threshold_text(row, side=side)
@@ -1451,13 +1358,7 @@ def _prop_threshold_verdict(row, side, entered_odds):
     )
 
 
-def _prop_threshold_check_text(row, side, entered_odds):
-    """Immediate log-form verdict text for ``entered_odds`` vs the side threshold."""
-    return _prop_threshold_verdict(row, side, entered_odds)[1]
-
-
 def _prop_book_odds(row):
-    row = _as_dict(row)
     if _prop_is_fair_only(row):
         return None
     odds = _optional_float(row.get("odds"))
@@ -1471,14 +1372,12 @@ def _prop_book_odds(row):
 
 
 def _prop_is_fair_only(row):
-    row = _as_dict(row)
     if str(row.get("pricing_mode") or "").strip().upper() == "FAIR_ODDS_ONLY":
         return True
     return "[FAIR" in str(row.get("pricing_badge") or "").upper()
 
 
 def _prop_is_estimated(row):
-    row = _as_dict(row)
     if str(row.get("pricing_mode") or "").strip().upper() == "ESTIMATED_MAIN_ODDS":
         return True
     if "[EST" in str(row.get("pricing_badge") or "").upper():
@@ -1491,7 +1390,6 @@ def _prop_is_estimated(row):
 
 def _prop_target_id(row):
     """Stable short id for one log-form target (widget keys / ladder keys)."""
-    row = _as_dict(row)
     bet_id = _clean_display_text(row.get("bet_id")) or _clean_display_text(row.get("id"))
     if bet_id:
         base = f"bet:{bet_id}"
@@ -1518,7 +1416,6 @@ def _prop_real_book_odds(row, side=None):
     row carrying ``best_<side>_book``) counts as a real quote. The generic
     ``odds``/``price`` fields are only trusted on the row's own side.
     """
-    row = _as_dict(row)
     if _prop_is_estimated(row) or _prop_is_fair_only(row):
         return None
     side = str(side or _prop_side(row) or "").strip().lower()
@@ -1545,7 +1442,6 @@ def _prop_real_book_odds(row, side=None):
 
 def _prop_real_book_name(row, side=None):
     """``best_<side>_book`` for a real quote on ``side``; never the generic book."""
-    row = _as_dict(row)
     if _prop_real_book_odds(row, side) is None:
         return ""
     side = str(side or _prop_side(row) or "").strip().lower()
@@ -1553,7 +1449,6 @@ def _prop_real_book_name(row, side=None):
 
 
 def _prop_is_go_live_real(row):
-    row = _as_dict(row)
     if _prop_is_estimated(row) or _prop_is_fair_only(row):
         return False
     if row.get("is_informational"):
@@ -1568,7 +1463,6 @@ def _prop_is_go_live_real(row):
 
 def _prop_ev_pill(row):
     """EV pill: neutral for estimated/fair/info-only, green/red only if real GO-LIVE."""
-    row = _as_dict(row)
     ev_value = _prop_ev_value(row)
     if _prop_is_fair_only(row) or ev_value is None:
         return pill("EV —", "info")
@@ -1580,7 +1474,6 @@ def _prop_ev_pill(row):
 def _prop_ev_text(row):
     """Table EV text matching the pill: ``est. +x%`` for estimated /
     info-only rows, plain ``+x%`` only for a real GO-LIVE quote."""
-    row = _as_dict(row)
     ev_value = _prop_ev_value(row)
     if ev_value is None or _prop_is_fair_only(row):
         return "—"
@@ -1591,13 +1484,7 @@ def _prop_ev_text(row):
 
 
 def _prop_injury_status(row):
-    row = _as_dict(row)
     status = row.get("injury_status") or row.get("report_status")
-    if status is None:
-        status = row.get("status")
-        # Bare game-status enums (STATUS_SCHEDULED, ...) are not injuries.
-        if isinstance(status, str) and status.strip().lower().startswith("status "):
-            return None
     text = _clean_display_text(status)
     if not text or text.lower() in _PROP_HEALTHY_INJURY:
         return None
@@ -1625,7 +1512,6 @@ def nfl_prop_badges(row):
 
 
 def _prop_matchup_label(row):
-    row = _as_dict(row)
     matchup = _clean_display_text(row.get("matchup"))
     if matchup:
         return matchup
@@ -1643,7 +1529,6 @@ def _prop_matchup_label(row):
 
 
 def _prop_line_label(row):
-    row = _as_dict(row)
     display = _clean_display_text(row.get("display_line"))
     if display:
         return display
@@ -1841,30 +1726,17 @@ def _get_scored_nfl_props_cached(
     are cached, keyed by the per-click ``refresh_nonce`` (minted in
     session_state on each Refresh click) with no TTL, so reruns without
     a click reuse the nonce's result and a new session's first click
-    always re-scores. A legacy integer tick (or a nonce passed as the
-    first argument) is still accepted for older callers/stubs.
+    always re-scores.
     """
     nonce = str(refresh_nonce or "").strip()
-    if isinstance(refresh_tick, str):
-        nonce = nonce or refresh_tick.strip()
-        tick = 1 if nonce else 0
-    else:
-        try:
-            tick = int(refresh_tick or 0)
-        except (TypeError, ValueError):
-            tick = 0
-    if saved_only or (not nonce and tick == 0):
+    if saved_only or (not nonce and refresh_tick == 0):
         fresh = _load_saved_nfl_props_slate()
         if fresh is not None:
             return fresh, "saved", None
         stale = _load_saved_nfl_props_slate(allow_stale=True)
         return stale, ("saved-stale" if stale is not None else "none"), None
-    if use_saved and not nonce:
-        fresh = _load_saved_nfl_props_slate()
-        if fresh is not None:
-            return fresh, "saved", None
     try:
-        return _score_nfl_props_live_cached(nonce or f"tick:{tick}")
+        return _score_nfl_props_live_cached(nonce or f"tick:{refresh_tick}")
     except Exception as exc:
         stale = _load_saved_nfl_props_slate(allow_stale=True)
         if stale is not None:
@@ -1883,38 +1755,18 @@ def _prop_slate_cache_key(scored):
     return hashlib.sha256(payload.encode("utf-8", "ignore")).hexdigest()
 
 
-def _prop_card_time_bucket(now=None, time_bucket=None):
+def _prop_card_time_bucket(now=None):
     """``(bucket, bucket_datetime)`` for the minute containing ``now``.
 
     The bucket start is passed to the assembler as ``now`` so its kickoff
     gate uses the bucket time consistently with the cache key.
     """
-    if time_bucket is not None:
-        try:
-            bucket = int(time_bucket)
-        except (TypeError, ValueError):
-            bucket = int(time.time() // 60)
-        return bucket, datetime.fromtimestamp(bucket * 60, tz=timezone.utc)
     if now is None:
         stamp = time.time()
-    elif isinstance(now, datetime):
+    else:
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
         stamp = now.timestamp()
-    elif isinstance(now, str):
-        try:
-            parsed = datetime.fromisoformat(now.replace("Z", "+00:00"))
-        except ValueError:
-            stamp = time.time()
-        else:
-            if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=timezone.utc)
-            stamp = parsed.timestamp()
-    else:
-        try:
-            stamp = float(now)
-        except (TypeError, ValueError):
-            stamp = time.time()
     bucket = int(stamp // 60)
     return bucket, datetime.fromtimestamp(bucket * 60, tz=timezone.utc)
 
@@ -1943,14 +1795,14 @@ def _assemble_nfl_prop_card_cached(
 def _get_nfl_prop_card_cached(
     scored, bankroll=100.0, max_picks=20, min_ev=0.0,
     skip_questionable=False, existing_week_stake=0.0,
-    now=None, time_bucket=None,
+    now=None,
 ):
     """Assemble a prop card, cached on (slate hash, card params, time
     bucket). The slate itself is passed into the cached function, so
     there is no shared registry an eviction could race."""
     slate = scored if isinstance(scored, dict) else {}
     slate_hash = _prop_slate_cache_key(slate)
-    bucket, bucket_dt = _prop_card_time_bucket(now=now, time_bucket=time_bucket)
+    bucket, bucket_dt = _prop_card_time_bucket(now=now)
     return _assemble_nfl_prop_card_cached(
         slate,
         slate_hash,
@@ -2136,11 +1988,6 @@ def _saved_prop_slate_stale_reason(slate, current_season=None, current_week=None
         if generated.tzinfo is None:
             generated = generated.replace(tzinfo=timezone.utc)
         current = now or datetime.now(timezone.utc)
-        if isinstance(current, str):
-            try:
-                current = datetime.fromisoformat(current.replace("Z", "+00:00"))
-            except ValueError:
-                current = datetime.now(timezone.utc)
         if current.tzinfo is None:
             current = current.replace(tzinfo=timezone.utc)
         age_seconds = (current - generated).total_seconds()
@@ -2634,6 +2481,13 @@ def _injuries_for_briefing(injuries_by_team, ev_bets, spread_ev_bets, total_ev_b
     return scoped if scoped else injuries
 
 
+def _render_citations(cites, citation_md_fn):
+    if cites:
+        with st.expander(f"Sources ({len(cites)})"):
+            for cite in cites:
+                st.markdown(citation_md_fn(cite))
+
+
 def render_nfl_ai_analyst_page(citation_md_fn):
     from model.ai_analyst import (
         ask_betting_analyst,
@@ -2691,9 +2545,7 @@ def render_nfl_ai_analyst_page(citation_md_fn):
         )
         if prop_stale_reason:
             st.caption(f"NFL prop context unavailable — {prop_stale_reason}.")
-    if prop_stale_reason:
-        prop_context, prop_leans_count = "", 0
-    elif isinstance(prop_scored, dict) and prop_scored:
+    if isinstance(prop_scored, dict) and prop_scored and not prop_stale_reason:
         try:
             prop_card = _get_nfl_prop_card_cached(
                 prop_scored, bankroll=100.0, max_picks=20, min_ev=0.0,
@@ -2747,11 +2599,7 @@ def render_nfl_ai_analyst_page(citation_md_fn):
         if st.session_state.get("nfl_ai_scout_result") and st.session_state.get("nfl_ai_scout_key") == scout_key:
             res = st.session_state["nfl_ai_scout_result"]
             st.markdown(res.get("text", ""))
-            cites = res.get("citations") or []
-            if cites:
-                with st.expander(f"Sources ({len(cites)})"):
-                    for cite in cites:
-                        st.markdown(citation_md_fn(cite))
+            _render_citations(res.get("citations"), citation_md_fn)
 
     ev_bets, spread_ev_bets, total_ev_bets = extract_nfl_briefing_candidates(scored)
     with col_brief, ui_card("gdcard_nfl_ai_brief"):
@@ -2784,11 +2632,7 @@ def render_nfl_ai_analyst_page(citation_md_fn):
         if st.session_state.get("nfl_ai_briefing_result"):
             res = st.session_state["nfl_ai_briefing_result"]
             st.markdown(res.get("text", ""))
-            cites = res.get("citations") or []
-            if cites:
-                with st.expander(f"Sources ({len(cites)})"):
-                    for cite in cites:
-                        st.markdown(citation_md_fn(cite))
+            _render_citations(res.get("citations"), citation_md_fn)
 
     with ui_card("gdcard_nfl_ai_chat"):
         hdr_col, clr_col = st.columns([4, 1], vertical_alignment="center")
@@ -2805,10 +2649,7 @@ def render_nfl_ai_analyst_page(citation_md_fn):
         for msg in st.session_state["nfl_ai_chat_history"]:
             with chat_box, st.chat_message(msg["role"]):
                 st.markdown(msg.get("content", ""))
-                if msg.get("citations"):
-                    with st.expander(f"Sources ({len(msg['citations'])})"):
-                        for cite in msg["citations"]:
-                            st.markdown(citation_md_fn(cite))
+                _render_citations(msg.get("citations"), citation_md_fn)
         if prompt := st.chat_input("Ask about QB injuries, weather, key numbers, or bankroll...", key="nfl_ai_chat_input"):
             st.session_state["nfl_ai_chat_history"].append({"role": "user", "content": prompt})
             with chat_box, st.chat_message("user"):
@@ -2840,10 +2681,7 @@ def render_nfl_ai_analyst_page(citation_md_fn):
                         )
                         st.markdown(res.get("text", ""))
                         cites = res.get("citations") or []
-                        if cites:
-                            with st.expander(f"Sources ({len(cites)})"):
-                                for cite in cites:
-                                    st.markdown(citation_md_fn(cite))
+                        _render_citations(cites, citation_md_fn)
                         st.session_state["nfl_ai_interaction_id"] = res.get("interaction_id")
                         st.session_state["nfl_ai_chat_history"].append({
                             "role": "assistant",
@@ -2854,9 +2692,6 @@ def render_nfl_ai_analyst_page(citation_md_fn):
                         st.error(f"Analyst error: {exc}")
 
 
-# ---------------------------------------------------------------------------
-# Milestone 5-C: NFL model accuracy (saved summary, fast to load)
-# ---------------------------------------------------------------------------
 
 def _acc_num(value):
     number = _optional_float(value)
@@ -2870,17 +2705,6 @@ def _acc_fmt(value, digits=2, signed=False):
     if number is None:
         return "—"
     return f"{number:+.{digits}f}" if signed else f"{number:.{digits}f}"
-
-
-def _acc_pct(value, signed=False):
-    number = _acc_num(value)
-    if number is None:
-        return "—"
-    return f"{number:+.1%}" if signed else f"{number:.1%}"
-
-
-def _acc_dict(value):
-    return value if isinstance(value, dict) else {}
 
 
 def _acc_list(value):
@@ -2901,7 +2725,7 @@ def _acc_time_et(value):
 
 
 def _acc_is_low_sample(block, n=None):
-    block = _acc_dict(block)
+    block = _as_dict(block)
     if n is None:
         n = _acc_num(block.get("n"))
     if "low_sample" in block and block.get("low_sample") is not None:
@@ -2911,7 +2735,7 @@ def _acc_is_low_sample(block, n=None):
 
 def _acc_low_suffix(block, n=None):
     if n is None:
-        n = _acc_num(_acc_dict(block).get("n"))
+        n = _acc_num(_as_dict(block).get("n"))
     if not _acc_is_low_sample(block, n=n):
         return ""
     return f" (low sample: n={int(n)})" if n is not None else " (low sample)"
@@ -2954,7 +2778,7 @@ def _render_accuracy_recompute_button():
 def _acc_calibration_chart(calibration):
     rows = []
     for bucket in _acc_list(calibration):
-        bucket = _acc_dict(bucket)
+        bucket = _as_dict(bucket)
         pred = _acc_num(bucket.get("mean_predicted"))
         actual = _acc_num(bucket.get("actual_rate"))
         if pred is None or actual is None:
@@ -3009,25 +2833,19 @@ def render_nfl_model_accuracy_section():
     section("Model Accuracy (predictions vs actual results)")
     from dashboard.nfl_receptions import render as render_receptions
     render_receptions()
-    try:
-        payload = load_accuracy_summary(path=NFL_ACCURACY_SUMMARY_PATH)
-    except TypeError:
-        payload = load_accuracy_summary(NFL_ACCURACY_SUMMARY_PATH)
-    except Exception:
-        payload = None
-    if not _acc_dict(payload):
+    payload = load_accuracy_summary(path=NFL_ACCURACY_SUMMARY_PATH)
+    if not payload:
         st.info("No saved accuracy summary yet. Recompute now (about 20-30 seconds) to grade logged predictions against actual results.")
         _render_accuracy_recompute_button()
         return
 
-    payload = _acc_dict(payload)
     st.caption(f"Last updated {_acc_time_et(payload.get('generated_at'))}")
     age_days = _acc_age_days(payload.get("generated_at"))
     if age_days is not None and age_days > 7:
         st.warning(f"This report is {age_days} days old; press Recompute now to refresh.")
     _render_accuracy_recompute_button()
 
-    sources = _acc_dict(payload.get("sources"))
+    sources = _as_dict(payload.get("sources"))
     choice = st.radio(
         "Which predictions?",
         options=["live", "backtest"],
@@ -3042,7 +2860,7 @@ def render_nfl_model_accuracy_section():
         )
     else:
         st.caption("Live lines are the sportsbook lines captured before kickoff.")
-    summary = _acc_dict(sources.get(choice))
+    summary = _as_dict(sources.get(choice))
     if not summary:
         st.info("No saved summary for this view yet. Press Recompute now to build it.")
         return
@@ -3051,18 +2869,18 @@ def render_nfl_model_accuracy_section():
     if choice == "live" and (n_games is None or n_games < 50):
         st.info(f"{int(n_games or 0)} games graded so far; numbers become meaningful after ~50 games")
 
-    team = _acc_dict(summary.get("team"))
-    margin = _acc_dict(team.get("margin"))
-    total = _acc_dict(team.get("total"))
+    team = _as_dict(summary.get("team"))
+    margin = _as_dict(team.get("margin"))
+    total = _as_dict(team.get("total"))
     mkt_margin_mae = _acc_num(team.get("market_margin_mae"))
     if mkt_margin_mae is None:
-        mkt_margin_mae = _acc_num(_acc_dict(team.get("market_margin")).get("mae"))
+        mkt_margin_mae = _acc_num(_as_dict(team.get("market_margin")).get("mae"))
     mkt_total_mae = _acc_num(team.get("market_total_mae"))
     if mkt_total_mae is None:
-        mkt_total_mae = _acc_num(_acc_dict(team.get("market_total")).get("mae"))
-    ats = _acc_dict(_acc_dict(team.get("ats")).get("overall"))
-    ou = _acc_dict(_acc_dict(team.get("ou")).get("overall"))
-    home_win = _acc_dict(team.get("home_win"))
+        mkt_total_mae = _acc_num(_as_dict(team.get("market_total")).get("mae"))
+    ats = _as_dict(_as_dict(team.get("ats")).get("overall"))
+    ou = _as_dict(_as_dict(team.get("ou")).get("overall"))
+    home_win = _as_dict(team.get("home_win"))
 
     section("Team predictions: how far off was the model?")
     c1, c2, c3, c4, c5 = st.columns(5, gap="small")
@@ -3071,9 +2889,9 @@ def render_nfl_model_accuracy_section():
               help="lower is better")
     c2.metric(f"Total error (model){_acc_low_suffix(total)}",
               _acc_fmt(total.get("mae"), 1) + (" pts" if _acc_num(total.get("mae")) is not None else ""))
-    c3.metric(f"Against the spread{_acc_low_suffix(ats)}", _acc_pct(ats.get("hit_rate")),
+    c3.metric(f"Against the spread{_acc_low_suffix(ats)}", _prob_text(ats.get("hit_rate")),
               help=str(ats.get("record") or "—"))
-    c4.metric(f"Over / Under{_acc_low_suffix(ou)}", _acc_pct(ou.get("hit_rate")), help=str(ou.get("record") or "—"))
+    c4.metric(f"Over / Under{_acc_low_suffix(ou)}", _prob_text(ou.get("hit_rate")), help=str(ou.get("record") or "—"))
     c5.metric(f"Win-probability Brier score{_acc_low_suffix(home_win)}", _acc_fmt(home_win.get("brier"), 3))
     st.caption(
         f"On average the model's predicted margin was off by {_acc_fmt(margin.get('mae'), 1)} points; "
@@ -3082,9 +2900,9 @@ def render_nfl_model_accuracy_section():
         f"the closing total was off by {_acc_fmt(mkt_total_mae, 1)} points."
     )
     st.caption(
-        f"Into the spread (ATS): record {esc(ats.get('record') or '—')} — won {_acc_pct(ats.get('hit_rate'))} of decided games "
+        f"Into the spread (ATS): record {esc(ats.get('record') or '—')} — won {_prob_text(ats.get('hit_rate'))} of decided games "
         f"(you need more than 52.4% to break even at -110 odds){_acc_low_suffix(ats)}. "
-        f"Over/Under: record {esc(ou.get('record') or '—')} — won {_acc_pct(ou.get('hit_rate'))} of decided games (same 52.4% break-even){_acc_low_suffix(ou)}."
+        f"Over/Under: record {esc(ou.get('record') or '—')} — won {_prob_text(ou.get('hit_rate'))} of decided games (same 52.4% break-even){_acc_low_suffix(ou)}."
     )
     st.caption(
         "Win-probability Brier score: lower is better; 0.25 = coin flip (guessing 50/50 every game), "
@@ -3100,14 +2918,14 @@ def render_nfl_model_accuracy_section():
     section("When the model disagrees with the line")
     disagree_rows = []
     for label, key in (("Against the spread", "ats"), ("Over/Under", "ou")):
-        by = _acc_dict(_acc_dict(team.get(key)).get("by_disagreement"))
+        by = _as_dict(_as_dict(team.get(key)).get("by_disagreement"))
         for threshold, rec in by.items():
-            rec = _acc_dict(rec)
+            rec = _as_dict(rec)
             disagree_rows.append({
                 "Market": label,
                 "Model disagrees by at least (points)": threshold,
                 "Record": rec.get("record") or "—",
-                "Win %": _acc_pct(rec.get("hit_rate")),
+                "Win %": _prob_text(rec.get("hit_rate")),
                 "Break-even": "52.4%",
                 "Games": rec.get("n") if _acc_num(rec.get("n")) is not None else "—",
                 "Low sample": "low sample" if _acc_is_low_sample(rec) else "",
@@ -3120,10 +2938,10 @@ def render_nfl_model_accuracy_section():
         st.caption("No disagreement breakdown available in this summary.")
 
     section("Biggest misses")
-    misses = _acc_list(_acc_dict(summary.get("biggest_misses")).get("team"))
+    misses = _acc_list(_as_dict(summary.get("biggest_misses")).get("team"))
     miss_rows = []
     for miss in misses:
-        miss = _acc_dict(miss)
+        miss = _as_dict(miss)
         game = f"{miss.get('away_team') or '?'} @ {miss.get('home_team') or '?'}" \
             if (miss.get("away_team") or miss.get("home_team")) else str(miss.get("game_id") or "—")
         miss_rows.append({
@@ -3135,10 +2953,10 @@ def render_nfl_model_accuracy_section():
     if miss_rows:
         st.dataframe(pd.DataFrame(miss_rows), hide_index=True, width="stretch")
         for idx, miss in enumerate(misses):
-            miss = _acc_dict(miss)
+            miss = _as_dict(miss)
             game = miss_rows[idx]["Game"] if idx < len(miss_rows) else "Game"
             with st.expander(f"Input features — {esc(game)}"):
-                features = _acc_dict(miss.get("features"))
+                features = _as_dict(miss.get("features"))
                 notable = [n for n in _acc_list(miss.get("notable_features")) if isinstance(n, dict)]
                 if notable:
                     for item in notable[:12]:
@@ -3158,13 +2976,12 @@ def render_nfl_model_accuracy_section():
     else:
         st.caption("No biggest-miss games in this summary yet.")
 
-    # ---------------- Props ----------------
     section("Player props: how far off was the model?")
-    props = _acc_dict(summary.get("props"))
-    by_type = _acc_dict(props.get("by_type"))
+    props = _as_dict(summary.get("props"))
+    by_type = _as_dict(props.get("by_type"))
     prop_rows = []
     for prop_type, block in by_type.items():
-        block = _acc_dict(block)
+        block = _as_dict(block)
         bias = _acc_num(block.get("bias"))
         mae_val = _acc_num(block.get("mae"))
         if bias is None:
@@ -3191,57 +3008,54 @@ def render_nfl_model_accuracy_section():
 
     # Anytime TD calibration line
     td_blocks = []
-    overall = _acc_dict(props.get("overall"))
-    if _acc_dict(overall.get("anytime_td")):
-        td_blocks.append(("Anytime TD", _acc_dict(overall.get("anytime_td"))))
+    overall = _as_dict(props.get("overall"))
+    if _as_dict(overall.get("anytime_td")):
+        td_blocks.append(("Anytime TD", _as_dict(overall.get("anytime_td"))))
     for prop_type, block in by_type.items():
-        block = _acc_dict(block)
-        if _acc_dict(block.get("anytime_td")):
+        block = _as_dict(block)
+        if _as_dict(block.get("anytime_td")):
             if str(prop_type) != "Anytime TD" or not td_blocks:
-                td_blocks.append((str(prop_type), _acc_dict(block.get("anytime_td"))))
+                td_blocks.append((str(prop_type), _as_dict(block.get("anytime_td"))))
     for prop_type, td in td_blocks[:3]:
         st.caption(
-            f"Anytime TD calibration ({esc(prop_type)}): model said {_acc_pct(td.get('mean_p_over'))}, "
-            f"actual {_acc_pct(td.get('scored_td_rate'))} "
-            f"— i.e. the model said {_acc_pct(td.get('mean_p_over'))} and touchdowns happened {_acc_pct(td.get('scored_td_rate'))} of the time "
+            f"Anytime TD calibration ({esc(prop_type)}): model said {_prob_text(td.get('mean_p_over'))}, "
+            f"actual {_prob_text(td.get('scored_td_rate'))} "
+            f"— i.e. the model said {_prob_text(td.get('mean_p_over'))} and touchdowns happened {_prob_text(td.get('scored_td_rate'))} of the time "
             f"(Brier {_acc_fmt(td.get('brier'), 3)}; lower is better){_acc_low_suffix(td)}."
         )
 
     section("Profitability (real prices only)")
-    profitability = _acc_dict(overall.get("profitability"))
-    if not profitability and by_type:
-        profitability = {}
+    profitability = _as_dict(overall.get("profitability"))
     prof_n = _acc_num(profitability.get("n")) or 0
     if prof_n == 0:
         st.caption("No graded props with real sportsbook prices yet: profitability can't be measured until real prices are logged")
     else:
         st.caption(
-            f"Only props with a real sportsbook price count here: won {_acc_pct(profitability.get('hit_rate'))} "
-            f"vs a break-even of {_acc_pct(profitability.get('mean_break_even'))} at those prices "
+            f"Only props with a real sportsbook price count here: won {_prob_text(profitability.get('hit_rate'))} "
+            f"vs a break-even of {_prob_text(profitability.get('mean_break_even'))} at those prices "
             f"(flat-stake ROI {_acc_fmt(profitability.get('roi_flat'), 3, signed=True)} per $1 staked, n={int(prof_n)}){_acc_low_suffix(profitability)}. "
             "This is the only profitability number measured with real prices."
         )
     section("Direction vs the line (informational, not a profitability measure)")
-    direction = _acc_dict(overall.get("direction_vs_line"))
+    direction = _as_dict(overall.get("direction_vs_line"))
     dir_n = _acc_num(direction.get("n")) or 0
     if dir_n:
         st.caption(
-            f"The model's side beat the (often estimated) line {_acc_pct(direction.get('hit_rate'))} of the time (n={int(dir_n)}){_acc_low_suffix(direction)}. "
+            f"The model's side beat the (often estimated) line {_prob_text(direction.get('hit_rate'))} of the time (n={int(dir_n)}){_acc_low_suffix(direction)}. "
             "This is informational only — it is not a profitability measure because many of those lines had no real price."
         )
     else:
         st.caption("No informational direction-vs-the-line rows in this summary yet (this is not a profitability measure).")
 
-    # ---------------- What the model gets wrong ----------------
     section("What the model gets wrong")
-    factors = _acc_dict(summary.get("factor_analysis"))
-    sig_team = [f for f in _acc_list(factors.get("team")) if _acc_dict(f).get("significant")]
-    sig_props = [f for f in _acc_list(factors.get("props")) if _acc_dict(f).get("significant")]
+    factors = _as_dict(summary.get("factor_analysis"))
+    sig_team = [f for f in _acc_list(factors.get("team")) if _as_dict(f).get("significant")]
+    sig_props = [f for f in _acc_list(factors.get("props")) if _as_dict(f).get("significant")]
     tested = 0
-    for meta in (_acc_dict(summary.get("factor_analysis_team_meta")),
-                 _acc_dict(summary.get("factor_analysis_props_meta"))):
+    for meta in (_as_dict(summary.get("factor_analysis_team_meta")),
+                 _as_dict(summary.get("factor_analysis_props_meta"))):
         for value in meta.values():
-            tested += int(_acc_num(_acc_dict(value).get("factors_tested")) or 0)
+            tested += int(_acc_num(_as_dict(value).get("factors_tested")) or 0)
     if not tested:
         tested = len(_acc_list(factors.get("team"))) + len(_acc_list(factors.get("props")))
     st.caption(
@@ -3250,9 +3064,9 @@ def render_nfl_model_accuracy_section():
 
     def _sorted_factors(items):
         def _strength(item):
-            item = _acc_dict(item)
+            item = _as_dict(item)
             return abs(_acc_num(item.get("rho")) or _acc_num(item.get("corr")) or 0.0)
-        return sorted([_acc_dict(i) for i in items], key=_strength, reverse=True)
+        return sorted([_as_dict(i) for i in items], key=_strength, reverse=True)
 
     grouped = {}
     for factor in sig_team:
@@ -3279,10 +3093,10 @@ def render_nfl_model_accuracy_section():
         st.caption("No factors survived the correction in this summary — nothing stood out as a systematic blind spot.")
 
     segment_rows = []
-    team_segments = _acc_dict(_acc_dict(summary.get("segments")).get("team"))
+    team_segments = _as_dict(_as_dict(summary.get("segments")).get("team"))
     for category, blocks in team_segments.items():
-        for segment, values in _acc_dict(blocks).items():
-            values = _acc_dict(values)
+        for segment, values in _as_dict(blocks).items():
+            values = _as_dict(values)
             bias = values.get("mean_signed_error")
             if bias is None:
                 bias = values.get("bias")

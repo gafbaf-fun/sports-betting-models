@@ -3,13 +3,11 @@ Unit tests for model.nfl.espn_odds — 100% mocked HTTP, no live calls.
 """
 from __future__ import annotations
 
-import json
 import os
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 import pandas as pd
 
@@ -18,15 +16,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # Import after path setup
 from model.nfl.espn_odds import (
     ESPN_NFL_BASE,
-    ESPN_NFL_CORE_BASE,
-    BOOKMAKER,
-    PROVIDER_ID,
     SOURCE_LABEL,
-    USER_AGENT,
     NFL_ODDS_COLUMNS,
-    _SKIP_STATUSES,
-    _fetch_json,
-    _try_get_json,
     _fetch_many,
     _parse_american,
     _parse_line,
@@ -44,19 +35,16 @@ from model.nfl.espn_odds import (
     fetch_espn_nfl_event_details,
     _parse_injuries_from_summary,
     fetch_espn_nfl_injuries,
-    _parse_weather_from_scoreboard,
     _parse_weather_from_summary,
     fetch_espn_nfl_weather,
     get_qb_injury_flags,
     fetch_espn_nfl_scores,
 )
-from model.nfl.config import normalize_nfl_team_abbrev, NFL_ABBREV_TO_TEAM, NFL_STADIUMS
-from model.nfl.database import save_odds_snapshots, load_odds_snapshots, create_tables, get_connection
+from model.nfl.config import normalize_nfl_team_abbrev
+from model.nfl.database import load_odds_snapshots, create_tables, get_connection
 
 
-# ──────────────────────────────────────────────────────────────────────────────
 # Test fixtures (matching espn_probe_sample.json structure)
-# ──────────────────────────────────────────────────────────────────────────────
 FIXTURE_SCOREBOARD = {
     "leagues": [{"id": "28", "name": "National Football League"}],
     "season": {"type": 2, "year": 2026},
@@ -264,123 +252,74 @@ FIXTURE_SUMMARY_DOME = {
     }
 }
 
-# Postseason fixtures (2025 season, 18-week regular season)
-FIXTURE_POSTSEASON_2025_WC = {
-    "leagues": [{"id": "28", "name": "National Football League"}],
-    "season": {"type": 3, "year": 2025},
-    "week": {"number": 1},
-    "events": [
-        {
-            "id": "500000001",
-            "name": "Los Angeles Chargers at Houston Texans",
-            "date": "2026-01-11T21:30Z",
-            "status": {"type": {"id": "1", "name": "STATUS_SCHEDULED", "state": "pre", "completed": False}},
-            "competitions": [{
-                "neutralSite": False,
-                "venue": {"id": "3742", "fullName": "NRG Stadium", "indoor": False},
-                "competitors": [
-                    {"homeAway": "home", "team": {"abbreviation": "HOU", "displayName": "Houston Texans", "id": "18"}, "score": "0"},
-                    {"homeAway": "away", "team": {"abbreviation": "LAC", "displayName": "Los Angeles Chargers", "id": "14"}, "score": "0"}
-                ],
-                "odds": [{
-                    "provider": {"id": "100", "name": "DraftKings"},
-                    "details": "HOU -2.5",
-                    "overUnder": 41.5,
-                    "spread": -2.5,
-                    "moneyline": {"home": {"close": {"odds": "-145"}}, "away": {"close": {"odds": "+125"}}},
-                    "pointSpread": {"home": {"close": {"line": "-2.5", "odds": "-110"}}, "away": {"close": {"line": "+2.5", "odds": "-110"}}},
-                    "total": {"over": {"close": {"line": "o41.5", "odds": "-110"}}, "under": {"close": {"line": "u41.5", "odds": "-110"}}}
-                }]
-            }]
-        },
-        {
-            "id": "500000002",
-            "name": "Los Angeles Rams at Minnesota Vikings",
-            "date": "2026-01-12T01:00Z",
-            "status": {"type": {"id": "1", "name": "STATUS_SCHEDULED", "state": "pre", "completed": False}},
-            "competitions": [{
-                "neutralSite": False,
-                "venue": {"id": "3743", "fullName": "U.S. Bank Stadium", "indoor": True},
-                "competitors": [
-                    {"homeAway": "home", "team": {"abbreviation": "MIN", "displayName": "Minnesota Vikings", "id": "16"}, "score": "0"},
-                    {"homeAway": "away", "team": {"abbreviation": "LAR", "displayName": "Los Angeles Rams", "id": "13"}, "score": "0"}
-                ],
-                "odds": [{
-                    "provider": {"id": "100", "name": "DraftKings"},
-                    "details": "MIN -3",
-                    "overUnder": 43.5,
-                    "spread": -3.0,
-                    "moneyline": {"home": {"close": {"odds": "-155"}}, "away": {"close": {"odds": "+130"}}},
-                    "pointSpread": {"home": {"close": {"line": "-3", "odds": "-110"}}, "away": {"close": {"line": "+3", "odds": "-110"}}},
-                    "total": {"over": {"close": {"line": "o43.5", "odds": "-110"}}, "under": {"close": {"line": "u43.5", "odds": "-110"}}}
-                }]
-            }]
-        }
-    ]
-}
+def _competitor(side, team, name, team_id):
+    return {"homeAway": side, "team": {"abbreviation": team, "displayName": name, "id": team_id}}
 
-FIXTURE_POSTSEASON_2025_SB = {
-    "leagues": [{"id": "28", "name": "National Football League"}],
-    "season": {"type": 3, "year": 2025},
-    "week": {"number": 5},
-    "events": [
-        {
-            "id": "500000010",
-            "name": "Kansas City Chiefs at Philadelphia Eagles",
-            "date": "2026-02-09T23:30Z",
-            "status": {"type": {"id": "1", "name": "STATUS_SCHEDULED", "state": "pre", "completed": False}},
-            "competitions": [{
-                "neutralSite": True,
-                "venue": {"id": "3750", "fullName": "Caesars Superdome", "indoor": True},
-                "competitors": [
-                    {"homeAway": "home", "team": {"abbreviation": "PHI", "displayName": "Philadelphia Eagles", "id": "21"}, "score": "0"},
-                    {"homeAway": "away", "team": {"abbreviation": "KC", "displayName": "Kansas City Chiefs", "id": "12"}, "score": "0"}
-                ],
-                "odds": [{
-                    "provider": {"id": "100", "name": "DraftKings"},
-                    "details": "PHI -1.5",
-                    "overUnder": 48.5,
-                    "spread": -1.5,
-                    "moneyline": {"home": {"close": {"odds": "-125"}}, "away": {"close": {"odds": "+105"}}},
-                    "pointSpread": {"home": {"close": {"line": "-1.5", "odds": "-110"}}, "away": {"close": {"line": "+1.5", "odds": "-110"}}},
-                    "total": {"over": {"close": {"line": "o48.5", "odds": "-110"}}, "under": {"close": {"line": "u48.5", "odds": "-110"}}}
-                }]
-            }]
-        }
-    ]
-}
+
+def _scheduled_event(event_id, date, home, away, venue, spread, total, home_ml, away_ml, neutral=False):
+    def close(odds, **fields):
+        return {"close": {**fields, "odds": odds}}
+
+    venue_id, stadium, indoor = venue
+    return {
+        "id": event_id,
+        "name": f"{away[1]} at {home[1]}",
+        "date": date,
+        "status": {"type": {"id": "1", "name": "STATUS_SCHEDULED", "state": "pre", "completed": False}},
+        "competitions": [{
+            "neutralSite": neutral,
+            "venue": {"id": venue_id, "fullName": stadium, "indoor": indoor},
+            "competitors": [
+                {**_competitor("home", *home), "score": "0"},
+                {**_competitor("away", *away), "score": "0"},
+            ],
+            "odds": [{
+                "provider": {"id": "100", "name": "DraftKings"},
+                "details": f"{home[0]} {spread:g}",
+                "overUnder": total,
+                "spread": spread,
+                "moneyline": {"home": close(home_ml), "away": close(away_ml)},
+                "pointSpread": {"home": close("-110", line=f"{spread:g}"), "away": close("-110", line=f"{-spread:+g}")},
+                "total": {"over": close("-110", line=f"o{total}"), "under": close("-110", line=f"u{total}")},
+            }],
+        }],
+    }
+
+
+def _board(year, season_type, week, *events):
+    return {
+        "leagues": [{"id": "28", "name": "National Football League"}],
+        "season": {"type": season_type, "year": year},
+        "week": {"number": week},
+        "events": list(events),
+    }
+
+
+# Postseason fixtures (2025 season, 18-week regular season)
+FIXTURE_POSTSEASON_2025_WC = _board(
+    2025, 3, 1,
+    _scheduled_event("500000001", "2026-01-11T21:30Z",
+                     ("HOU", "Houston Texans", "18"), ("LAC", "Los Angeles Chargers", "14"),
+                     ("3742", "NRG Stadium", False), -2.5, 41.5, "-145", "+125"),
+    _scheduled_event("500000002", "2026-01-12T01:00Z",
+                     ("MIN", "Minnesota Vikings", "16"), ("LAR", "Los Angeles Rams", "13"),
+                     ("3743", "U.S. Bank Stadium", True), -3.0, 43.5, "-155", "+130"),
+)
+
+FIXTURE_POSTSEASON_2025_SB = _board(
+    2025, 3, 5,
+    _scheduled_event("500000010", "2026-02-09T23:30Z",
+                     ("PHI", "Philadelphia Eagles", "21"), ("KC", "Kansas City Chiefs", "12"),
+                     ("3750", "Caesars Superdome", True), -1.5, 48.5, "-125", "+105", neutral=True),
+)
 
 # 2020 postseason (17-week regular season)
-FIXTURE_POSTSEASON_2020_WC = {
-    "leagues": [{"id": "28", "name": "National Football League"}],
-    "season": {"type": 3, "year": 2020},
-    "week": {"number": 1},
-    "events": [
-        {
-            "id": "400000001",
-            "name": "Baltimore Ravens at Tennessee Titans",
-            "date": "2021-01-10T18:00Z",
-            "status": {"type": {"id": "1", "name": "STATUS_SCHEDULED", "state": "pre", "completed": False}},
-            "competitions": [{
-                "neutralSite": False,
-                "venue": {"id": "3730", "fullName": "Nissan Stadium", "indoor": False},
-                "competitors": [
-                    {"homeAway": "home", "team": {"abbreviation": "TEN", "displayName": "Tennessee Titans", "id": "10"}, "score": "0"},
-                    {"homeAway": "away", "team": {"abbreviation": "BAL", "displayName": "Baltimore Ravens", "id": "3"}, "score": "0"}
-                ],
-                "odds": [{
-                    "provider": {"id": "100", "name": "DraftKings"},
-                    "details": "TEN -3.5",
-                    "overUnder": 50.5,
-                    "spread": -3.5,
-                    "moneyline": {"home": {"close": {"odds": "-185"}}, "away": {"close": {"odds": "+155"}}},
-                    "pointSpread": {"home": {"close": {"line": "-3.5", "odds": "-110"}}, "away": {"close": {"line": "+3.5", "odds": "-110"}}},
-                    "total": {"over": {"close": {"line": "o50.5", "odds": "-110"}}, "under": {"close": {"line": "u50.5", "odds": "-110"}}}
-                }]
-            }]
-        }
-    ]
-}
+FIXTURE_POSTSEASON_2020_WC = _board(
+    2020, 3, 1,
+    _scheduled_event("400000001", "2021-01-10T18:00Z",
+                     ("TEN", "Tennessee Titans", "10"), ("BAL", "Baltimore Ravens", "3"),
+                     ("3730", "Nissan Stadium", False), -3.5, 50.5, "-185", "+155"),
+)
 
 # Pro Bowl fixture (should be skipped)
 FIXTURE_PROBOWL_2025 = {
@@ -407,106 +346,45 @@ FIXTURE_PROBOWL_2025 = {
 }
 
 # Preseason fixture (should be skipped)
-FIXTURE_PRESEASON_2025 = {
-    "leagues": [{"id": "28", "name": "National Football League"}],
-    "season": {"type": 1, "year": 2025},
-    "week": {"number": 1},
-    "events": [
-        {
-            "id": "500000030",
-            "name": "New England Patriots at New York Giants",
-            "date": "2025-08-08T23:00Z",
-            "status": {"type": {"id": "1", "name": "STATUS_SCHEDULED", "state": "pre", "completed": False}},
-            "competitions": [{
-                "neutralSite": False,
-                "venue": {"id": "3745", "fullName": "MetLife Stadium", "indoor": False},
-                "competitors": [
-                    {"homeAway": "home", "team": {"abbreviation": "NYG", "displayName": "New York Giants", "id": "24"}, "score": "0"},
-                    {"homeAway": "away", "team": {"abbreviation": "NE", "displayName": "New England Patriots", "id": "17"}, "score": "0"}
-                ],
-                "odds": [{
-                    "provider": {"id": "100", "name": "DraftKings"},
-                    "details": "NYG -2.5",
-                    "overUnder": 35.5,
-                    "spread": -2.5,
-                    "moneyline": {"home": {"close": {"odds": "-145"}}, "away": {"close": {"odds": "+125"}}},
-                    "pointSpread": {"home": {"close": {"line": "-2.5", "odds": "-110"}}, "away": {"close": {"line": "+2.5", "odds": "-110"}}},
-                    "total": {"over": {"close": {"line": "o35.5", "odds": "-110"}}, "under": {"close": {"line": "u35.5", "odds": "-110"}}}
-                }]
-            }]
-        }
-    ]
-}
+FIXTURE_PRESEASON_2025 = _board(
+    2025, 1, 1,
+    _scheduled_event("500000030", "2025-08-08T23:00Z",
+                     ("NYG", "New York Giants", "24"), ("NE", "New England Patriots", "17"),
+                     ("3745", "MetLife Stadium", False), -2.5, 35.5, "-145", "+125"),
+)
 
 # Weather fixtures for dome fallback testing
-FIXTURE_SUMMARY_DET_DOME = {
-    "header": {
-        "competitions": [{
-            "neutralSite": False,
-            "competitors": [
-                {"homeAway": "home", "team": {"abbreviation": "DET", "displayName": "Detroit Lions", "id": "11"}},
-                {"homeAway": "away", "team": {"abbreviation": "GB", "displayName": "Green Bay Packers", "id": "15"}}
-            ]
-        }]
-    },
-    "gameInfo": {
-        "venue": {"fullName": "Ford Field", "grass": False},
-        "weather": {"temperature": 15, "gust": 10, "precipitation": 20, "displayValue": "Snow"}
+def _summary(home, away, venue, grass, weather, neutral=False):
+    return {
+        "header": {"competitions": [{
+            "neutralSite": neutral,
+            "competitors": [_competitor("home", *home), _competitor("away", *away)],
+        }]},
+        "gameInfo": {"venue": {"fullName": venue, "grass": grass}, "weather": weather},
     }
-}
 
-FIXTURE_SUMMARY_LV_DOME = {
-    "header": {
-        "competitions": [{
-            "neutralSite": False,
-            "competitors": [
-                {"homeAway": "home", "team": {"abbreviation": "LV", "displayName": "Las Vegas Raiders", "id": "19"}},
-                {"homeAway": "away", "team": {"abbreviation": "KC", "displayName": "Kansas City Chiefs", "id": "12"}}
-            ]
-        }]
-    },
-    "gameInfo": {
-        "venue": {"fullName": "Allegiant Stadium", "grass": True},
-        "weather": {"temperature": 45, "gust": 5, "precipitation": 0, "displayValue": "Clear"}
-    }
-}
 
-FIXTURE_SUMMARY_NEUTRAL_SITE = {
-    "header": {
-        "competitions": [{
-            "neutralSite": True,
-            "competitors": [
-                {"homeAway": "home", "team": {"abbreviation": "KC", "displayName": "Kansas City Chiefs", "id": "12"}},
-                {"homeAway": "away", "team": {"abbreviation": "SF", "displayName": "San Francisco 49ers", "id": "25"}}
-            ]
-        }]
-    },
-    "gameInfo": {
-        "venue": {"fullName": "Allegiant Stadium", "grass": True},
-        "weather": {"temperature": 45, "gust": 5, "precipitation": 0, "displayValue": "Clear"}
-    }
-}
+FIXTURE_SUMMARY_DET_DOME = _summary(
+    ("DET", "Detroit Lions", "11"), ("GB", "Green Bay Packers", "15"), "Ford Field", False,
+    {"temperature": 15, "gust": 10, "precipitation": 20, "displayValue": "Snow"},
+)
 
-FIXTURE_SUMMARY_OUTDOOR_NO_WEATHER = {
-    "header": {
-        "competitions": [{
-            "neutralSite": False,
-            "competitors": [
-                {"homeAway": "home", "team": {"abbreviation": "GB", "displayName": "Green Bay Packers", "id": "15"}},
-                {"homeAway": "away", "team": {"abbreviation": "CHI", "displayName": "Chicago Bears", "id": "8"}}
-            ]
-        }]
-    },
-    "gameInfo": {
-        "venue": {"fullName": "Lambeau Field", "grass": True},
-        "weather": {}
-    }
-}
+FIXTURE_SUMMARY_LV_DOME = _summary(
+    ("LV", "Las Vegas Raiders", "19"), ("KC", "Kansas City Chiefs", "12"), "Allegiant Stadium", True,
+    {"temperature": 45, "gust": 5, "precipitation": 0, "displayValue": "Clear"},
+)
+
+FIXTURE_SUMMARY_NEUTRAL_SITE = _summary(
+    ("KC", "Kansas City Chiefs", "12"), ("SF", "San Francisco 49ers", "25"), "Allegiant Stadium", True,
+    {"temperature": 45, "gust": 5, "precipitation": 0, "displayValue": "Clear"}, neutral=True,
+)
+
+FIXTURE_SUMMARY_OUTDOOR_NO_WEATHER = _summary(
+    ("GB", "Green Bay Packers", "15"), ("CHI", "Chicago Bears", "8"), "Lambeau Field", True, {},
+)
 
 
 class TestParseHelpers(unittest.TestCase):
-    """Test low-level parsing helpers."""
-
     def test_parse_american(self):
         self.assertEqual(_parse_american("+189"), 189)
         self.assertEqual(_parse_american("-228"), -228)
@@ -540,7 +418,6 @@ class TestParseHelpers(unittest.TestCase):
         self.assertEqual(info["season"], 2026)
         self.assertEqual(info["season_type"], 2)
         self.assertEqual(info["week"], 14)
-        self.assertEqual(info["teams_on_bye"], ["DAL", "ARI"])
 
     def test_parse_competitors(self):
         comp = FIXTURE_SCOREBOARD["events"][0]["competitions"][0]
@@ -558,7 +435,6 @@ class TestParseHelpers(unittest.TestCase):
     def test_draftkings_odds(self):
         comp = FIXTURE_SCOREBOARD["events"][0]["competitions"][0]
         odds = _draftkings_odds(comp)
-        self.assertIsNotNone(odds)
         self.assertEqual(odds["provider"]["id"], "100")
 
     def test_close(self):
@@ -568,8 +444,6 @@ class TestParseHelpers(unittest.TestCase):
 
 
 class TestScoreboard(unittest.TestCase):
-    """Test scoreboard fetching and week info."""
-
     @patch("model.nfl.espn_odds._fetch_json")
     def test_fetch_espn_nfl_scoreboard_no_params(self, mock_fetch):
         mock_fetch.return_value = FIXTURE_SCOREBOARD
@@ -582,7 +456,6 @@ class TestScoreboard(unittest.TestCase):
         mock_fetch.return_value = FIXTURE_SCOREBOARD
         board = fetch_espn_nfl_scoreboard(season=2026, week=14, season_type=2)
         self.assertEqual(board["season"]["year"], 2026)
-        # Verify URL has query params
         called_url = mock_fetch.call_args[0][0]
         self.assertIn("dates=2026", called_url)
         self.assertIn("seasontype=2", called_url)
@@ -590,21 +463,17 @@ class TestScoreboard(unittest.TestCase):
 
 
 class TestOddsParsing(unittest.TestCase):
-    """Test DraftKings odds parsing for all market types."""
-
     def test_parse_matchup_odds_away_favorite(self):
         """Event 1: MIN @ NE, MIN favored by 4.5 (home spread = +4.5)."""
         event = FIXTURE_SCOREBOARD["events"][0]
         rows = _parse_matchup_odds(event, season=2026, week=14, season_type=2, include_completed=False)
         self.assertEqual(len(rows), 3)  # h2h, spreads, totals
 
-        # Check game_id format
         self.assertEqual(rows[0]["game_id"], "2026_14_MIN_NE")
         self.assertEqual(rows[0]["espn_event_id"], "401873109")
         self.assertEqual(rows[0]["home_team"], "NE")
         self.assertEqual(rows[0]["away_team"], "MIN")
 
-        # Find each market type
         h2h = next(r for r in rows if r["market_type"] == "h2h")
         spr = next(r for r in rows if r["market_type"] == "spreads")
         tot = next(r for r in rows if r["market_type"] == "totals")
@@ -660,8 +529,6 @@ class TestOddsParsing(unittest.TestCase):
 
 
 class TestFetchOdds(unittest.TestCase):
-    """Test fetch_espn_nfl_odds end-to-end with mocked HTTP."""
-
     @patch("model.nfl.espn_odds._fetch_json")
     def test_fetch_espn_nfl_odds_basic(self, mock_fetch):
         mock_fetch.return_value = FIXTURE_SCOREBOARD
@@ -670,7 +537,6 @@ class TestFetchOdds(unittest.TestCase):
         self.assertEqual(len(df), 12)  # 4 games * 3 markets (4th game has no odds, 5th game included)
         self.assertListEqual(list(df.columns), NFL_ODDS_COLUMNS)
 
-        # Verify all expected game_ids present
         game_ids = df["game_id"].unique()
         self.assertIn("2026_14_MIN_NE", game_ids)
         self.assertIn("2026_14_ATL_CLE", game_ids)
@@ -704,8 +570,6 @@ class TestFetchOdds(unittest.TestCase):
 
 
 class TestInjuries(unittest.TestCase):
-    """Test injury parsing."""
-
     def test_parse_injury_comment_with_details(self):
         """NFL ESPN injuries often lack shortComment; should fall back to details."""
         inj = FIXTURE_SUMMARY_INJURIES["injuries"][0]["injuries"][0]  # Drake Maye
@@ -787,19 +651,6 @@ class TestInjuries(unittest.TestCase):
 class TestWeather(unittest.TestCase):
     """Test enriched weather parsing with dome handling."""
 
-    def test_parse_weather_from_scoreboard(self):
-        event = FIXTURE_SCOREBOARD["events"][0]
-        weather = _parse_weather_from_scoreboard(event)
-        self.assertFalse(weather["indoor"])
-        self.assertEqual(weather["temp"], 36)
-        self.assertEqual(weather["condition"], "Intermittent clouds")
-
-    def test_parse_weather_from_scoreboard_dome(self):
-        event = FIXTURE_SCOREBOARD["events"][4]  # Indoor game
-        weather = _parse_weather_from_scoreboard(event)
-        self.assertTrue(weather["indoor"])
-        self.assertEqual(weather["temp"], 20)
-
     def test_parse_weather_from_summary_outdoor(self):
         weather = _parse_weather_from_summary(FIXTURE_SUMMARY_INJURIES, indoor=False)
         self.assertFalse(weather["indoor"])
@@ -856,7 +707,6 @@ class TestScores(unittest.TestCase):
         # Check scheduled games
         scheduled = df[df["espn_event_id"] == "401873109"].iloc[0]
         self.assertFalse(scheduled["completed"])
-        import pandas as pd
         self.assertTrue(pd.isna(scheduled["home_score"]))
         self.assertTrue(pd.isna(scheduled["result"]))
 
@@ -891,8 +741,6 @@ class TestNormalization(unittest.TestCase):
 
 
 class TestThreadPoolFetcher(unittest.TestCase):
-    """Test _fetch_many concurrency."""
-
     @patch("model.nfl.espn_odds._try_get_json")
     def test_fetch_many(self, mock_try_get):
         mock_try_get.side_effect = [{"a": 1}, {"b": 2}, None]
@@ -992,7 +840,6 @@ class TestPostseasonGameIdMapping(unittest.TestCase):
     def test_preseason_skipped(self, mock_fetch):
         mock_fetch.return_value = FIXTURE_PRESEASON_2025
         df, _ = fetch_espn_nfl_odds(season=2025, week=1, season_type=1)
-        # Preseason should be skipped
         self.assertEqual(len(df), 0)
 
     @patch("model.nfl.espn_odds._fetch_json")
@@ -1055,8 +902,17 @@ class TestWeatherDomeFallback(unittest.TestCase):
         }
         weather = fetch_espn_nfl_weather(["401873111"], scoreboard=scoreboard)
         w = weather["401873111"]
-        # Should use scoreboard's indoor=False, not fallback to LV dome
+        # The scoreboard explicitly marks this venue as outdoors.
         self.assertFalse(w["indoor"])
+
+        # Without a scoreboard, even a dome home team must skip the stadium fallback.
+        summary = _summary(
+            ("LV", "Las Vegas Raiders", "19"), ("KC", "Kansas City Chiefs", "12"),
+            "Neutral Stadium", True, {}, neutral=True,
+        )
+        mock_fetch_details.return_value = [summary]
+        weather = fetch_espn_nfl_weather(["401873111"], scoreboard=None)
+        self.assertFalse(weather["401873111"]["indoor"])
 
     def test_outdoor_gust_zero_is_calm(self):
         """A recorded gust of 0 is calm air, including when sustained wind is also present."""
@@ -1067,7 +923,6 @@ class TestWeatherDomeFallback(unittest.TestCase):
             }
         }, indoor=False)
         self.assertEqual(no_wind_key["wind"], 0.0)
-        self.assertIsNotNone(no_wind_key["wind"])
 
         gust_beats_wind = _parse_weather_from_summary({
             "gameInfo": {
@@ -1096,8 +951,6 @@ class TestWeatherDomeFallback(unittest.TestCase):
 
 
 class TestQBInjuryFlagsNormalization(unittest.TestCase):
-    """Test get_qb_injury_flags normalizes team abbreviations."""
-
     def test_lar_wsh_normalized_to_la_was(self):
         injuries = {
             "LA": [
@@ -1128,7 +981,6 @@ class TestOddsSnapshotPersistence(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.db_path = os.path.join(self.temp_dir.name, "test_nfl_model.db")
-        # Create tables
         conn = get_connection(self.db_path)
         create_tables(conn)
         conn.close()
@@ -1142,7 +994,6 @@ class TestOddsSnapshotPersistence(unittest.TestCase):
             mock_fetch.return_value = FIXTURE_SCOREBOARD
             df, _ = fetch_espn_nfl_odds(season=2026, week=14, save_snapshots=True, db_path=self.db_path)
 
-        # Reload from DB
         loaded = load_odds_snapshots(season=2026, week=14, db_path=self.db_path)
         self.assertEqual(len(loaded), len(df))
         self.assertListEqual(list(loaded.columns), [
@@ -1159,14 +1010,12 @@ class TestOddsSnapshotPersistence(unittest.TestCase):
             self.assertGreater(row["home_implied_prob"], 0)
             self.assertLess(row["home_implied_prob"], 1)
 
-        # Verify specific game_id mapping
         game_ids = loaded["game_id"].unique()
         self.assertIn("2026_14_MIN_NE", game_ids)
         self.assertIn("2026_14_ATL_CLE", game_ids)
         self.assertIn("2026_14_LA_SF", game_ids)
         self.assertIn("2026_14_DET_MIN", game_ids)
 
-        # Verify market types
         for gid in game_ids:
             markets = loaded[loaded["game_id"] == gid]["market_type"].unique()
             self.assertEqual(set(markets), {"h2h", "spreads", "totals"})

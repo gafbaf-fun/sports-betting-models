@@ -16,7 +16,6 @@ api = BalldontlieAPI(api_key=BALLDONTLIE_API_KEY)
 RATE_LIMIT_DELAY = 1.0  # All-Star tier: 60 req/min
 
 _teams_cache = None
-_player_id_cache = {}
 
 _STAT_FIELDS = (
     "min", "pts", "reb", "ast", "stl", "blk", "turnover",
@@ -185,74 +184,6 @@ def fetch_recent_player_box_scores(days=7, season=NBA_CURRENT_SEASON_YEAR):
     return fetch_player_box_scores_raw(season=season, start_date=start_date, end_date=end_date)
 
 
-# ===== Dashboard-compatible wrapper functions =====
-
-def fetch_team_stats(season=None):
-    """Fetch season games and compute team stats in dashboard-compatible format."""
-    season = season or NBA_CURRENT_SEASON_YEAR
-    print(f"Fetching team stats from BALLDONTLIE API (season {season})...")
-    try:
-        games_df = fetch_games(season=season)
-        if games_df.empty:
-            print("No games found, returning empty DataFrame")
-            return pd.DataFrame()
-        print(f"Got {len(games_df)} completed games")
-        team_stats = calculate_team_stats_from_games(games_df)
-        teams_df = fetch_teams()
-        team_stats = team_stats.merge(
-            teams_df[["team_abbrev", "team_id", "team_name"]], on="team_abbrev", how="left"
-        )
-        if "pace" not in team_stats.columns:
-            team_stats["pace"] = 100.0
-        if "season" not in team_stats.columns:
-            team_stats["season"] = f"{season}-{str(season + 1)[-2:]}"
-        print(f"Calculated stats for {len(team_stats)} teams")
-        return team_stats
-    except Exception as e:
-        print(f"Error fetching team stats: {e}")
-        return pd.DataFrame()
-
-
-def _load_cached_player_averages(season=None, max_age_hours=48, rename_minutes=True):
-    from model.database import get_cached_season_averages
-    season = season or NBA_CURRENT_SEASON_YEAR
-    cached_df = get_cached_season_averages(season=season, max_age_hours=max_age_hours)
-    if cached_df.empty:
-        return pd.DataFrame()
-    df = cached_df.copy()
-    if rename_minutes and "min" in df.columns:
-        df = df.rename(columns={"min": "minutes"})
-    if "tov" not in df.columns and "turnover" in df.columns:
-        df["tov"] = df["turnover"]
-    if "season" not in df.columns:
-        df["season"] = f"{season}-{str(season + 1)[-2:]}"
-    return df
-
-
-def fetch_player_stats(season=None):
-    """Load cached player season averages in dashboard-compatible format."""
-    season = season or NBA_CURRENT_SEASON_YEAR
-    print(f"Fetching player stats (season {season})...")
-    try:
-        df = _load_cached_player_averages(season=season, max_age_hours=48, rename_minutes=True)
-        if not df.empty:
-            print(f"Using {len(df)} cached season averages")
-            return df
-        print("No cached season averages found, will fetch when props are loaded")
-        return pd.DataFrame()
-    except Exception as e:
-        print(f"Error fetching player stats: {e}")
-        return pd.DataFrame()
-
-
-def get_player_season_stats(season=None):
-    """Get cached player season averages."""
-    df = _load_cached_player_averages(season=season, max_age_hours=48, rename_minutes=False)
-    if df.empty:
-        print("No cached season averages found. Run fetch_season_averages_for_players() first.")
-    return df
-
-
 def fetch_injuries():
     """Fetch current NBA injury list."""
     records = []
@@ -315,38 +246,6 @@ def get_team_injury_impact(team_abbrev, injuries_df=None, team_stats_df=None):
     return min(total_impact, 0.08)
 
 
-# ===== Player Season Averages Caching =====
-
-def search_player_id(player_name):
-    """Search BALLDONTLIE for a player's (player_id, team_abbrev), cached in memory."""
-    cache_key = player_name.lower().strip()
-    if cache_key in _player_id_cache:
-        return _player_id_cache[cache_key]
-
-    time.sleep(RATE_LIMIT_DELAY)
-    try:
-        parts = player_name.split()
-        last = parts[-1] if len(parts) > 1 else player_name
-        first = parts[0].lower() if len(parts) > 1 else ""
-        players = api.nba.players.list(search=last, per_page=50).data
-        if not players:
-            return (None, None)
-
-        target = player_name.lower()
-        match = (
-            next((p for p in players if f"{p.first_name} {p.last_name}".lower() == target), None)
-            or next((p for p in players if p.first_name.lower() == first and p.last_name.lower() == last.lower()), None)
-            or next((p for p in players if target in f"{p.first_name} {p.last_name}".lower() or f"{p.first_name} {p.last_name}".lower() in target), None)
-            or players[0]
-        )
-        result = (match.id, match.team.abbreviation if match.team else None)
-        _player_id_cache[cache_key] = result
-        return result
-    except Exception as e:
-        print(f"Error searching for player {player_name}: {e}")
-        return (None, None)
-
-
 def _fetch_and_store_averages(players_to_fetch, season, conn, progress_every=10):
     """Fetch season averages for a list of {'player_id', 'player_name', 'team_abbrev'} dicts."""
     from model.database import save_player_season_average
@@ -365,31 +264,6 @@ def _fetch_and_store_averages(players_to_fetch, season, conn, progress_every=10)
         except Exception as e:
             print(f"  Error fetching {player.get('player_name', 'unknown')}: {e}")
     return fetched
-
-
-def fetch_season_averages_for_players(player_names, season=NBA_CURRENT_SEASON_YEAR, max_calls=30):
-    """Fetch and cache missing season averages for a list of player names."""
-    from model.database import get_connection, get_cached_season_averages
-
-    conn = get_connection()
-    cached_df = get_cached_season_averages(season=season, max_age_hours=24, conn=conn)
-    cached_names = set(cached_df["player_name"].str.lower()) if not cached_df.empty else set()
-    missing = [n for n in player_names if n.lower() not in cached_names]
-    print(f"Player season averages: {len(cached_names)} cached, {len(missing)} need fetching")
-
-    resolved = []
-    for name in missing[:max_calls]:
-        pid, team_abbrev = search_player_id(name)
-        if pid:
-            resolved.append({"player_id": pid, "player_name": name, "team_abbrev": team_abbrev})
-        else:
-            print(f"  Could not find player ID for: {name}")
-
-    fetched = _fetch_and_store_averages(resolved, season, conn, progress_every=0)
-    print(f"Fetched {fetched} new player season averages")
-    all_averages = get_cached_season_averages(season=season, max_age_hours=24, conn=conn)
-    conn.close()
-    return all_averages
 
 
 def get_active_players_from_box_scores(days=7):

@@ -40,7 +40,7 @@ import os
 import shutil
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime
 
 import joblib
 import numpy as np
@@ -56,6 +56,7 @@ from model.feature_store import (
     load_clean_player_box_scores,
 )
 from model.model_trainer import PlayerPropModelTrainer, TeamBetModelTrainer
+from model.nba_publish import publish_nba_models_safely as publish_nba_models
 from model.nba_training_run import guarded_training, verify_incumbent
 
 MODELS_DIR = os.path.join(_ROOT, "data", "models")
@@ -73,9 +74,6 @@ PLAYER_META_FILENAME = "player_model_metadata.pkl"
 CALIBRATOR_FILENAME = "team_calibrator.pkl"
 
 
-# ---------------------------------------------------------------------------
-# Small helpers
-# ---------------------------------------------------------------------------
 def _load_meta(path):
     """Load a joblib metadata dict, returning None on any failure."""
     try:
@@ -88,8 +86,6 @@ def _load_meta(path):
 def _date_str(dt):
     """Normalize a datetime (or date-like) to an ISO ``YYYY-MM-DD`` string."""
     if isinstance(dt, datetime):
-        if dt.tzinfo is not None:
-            dt = dt.astimezone(timezone.utc)
         return dt.date().isoformat()
     return str(dt)[:10]
 
@@ -102,14 +98,7 @@ def _parse_date_value(raw):
     try:
         return datetime.strptime(raw[:10], "%Y-%m-%d")
     except (TypeError, ValueError):
-        pass
-    try:
-        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except (TypeError, ValueError):
         return None
-    if dt.tzinfo is not None:
-        dt = dt.astimezone(timezone.utc)
-    return dt
 
 
 def _meta_cutoff(meta):
@@ -131,9 +120,6 @@ def _max_game_date_str(games_df):
     return vals.str[:10].max()
 
 
-# ---------------------------------------------------------------------------
-# Canonical NBA common model file list
-# ---------------------------------------------------------------------------
 def nba_common_model_files():
     """File names of the NBA common models managed by this gate."""
     files = [
@@ -154,9 +140,6 @@ def nba_common_model_files():
     return files
 
 
-# ---------------------------------------------------------------------------
-# Incumbent cutoff parsing / validation
-# ---------------------------------------------------------------------------
 def parse_incumbent_cutoffs(models_dir):
     """Parse both incumbent metadata files.
 
@@ -222,33 +205,10 @@ def _validate_incumbent_metadata(models_dir):
     return cutoffs, None
 
 
-# ---------------------------------------------------------------------------
-# Holdout selection (fail-closed)
-# ---------------------------------------------------------------------------
-def select_holdout_games(games_df, cutoff, min_games=MIN_HOLDOUT_GAMES):
-    """Return (holdout_games_df, None) or (None, reason).
-
-    The holdout is every cached game with ``game_date`` strictly after the
-    incumbent cutoff.
-    """
-    cutoff_str = _date_str(cutoff)
-    if games_df is None or games_df.empty:
-        return None, "no cached game results"
-    dates = games_df["game_date"].astype(str).str[:10]
-    mask = dates > cutoff_str
-    n = int(mask.sum())
-    if n < min_games:
-        return None, (
-            f"insufficient new data: {n} cached games after incumbent cutoff "
-            f"{cutoff_str} (need {min_games})"
-        )
-    return games_df[mask], None
-
-
 def select_holdout_team_rows(X, y_w, y_m, meta, cutoff):
     """Select the holdout team-dataset rows (identical for both models).
 
-    Returns (X_sel, y_w_sel, y_m_sel) or None when no rows are selected.
+    Returns (X_sel, y_w_sel, y_m_sel, meta_sel) or None when no rows are selected.
     """
     if X is None or meta is None:
         return None
@@ -260,7 +220,7 @@ def select_holdout_team_rows(X, y_w, y_m, meta, cutoff):
     X_sel = X.iloc[idx].reset_index(drop=True)
     y_w_sel = np.asarray(y_w)[idx]
     y_m_sel = np.asarray(y_m)[idx]
-    return X_sel, y_w_sel, y_m_sel
+    return X_sel, y_w_sel, y_m_sel, meta.iloc[idx].reset_index(drop=True)
 
 
 def select_holdout_prop_rows(datasets, cutoff, min_rows=MIN_HOLDOUT_PROP_ROWS):
@@ -288,9 +248,6 @@ def select_holdout_prop_rows(datasets, cutoff, min_rows=MIN_HOLDOUT_PROP_ROWS):
     return selection, None
 
 
-# ---------------------------------------------------------------------------
-# Holdout split planning
-# ---------------------------------------------------------------------------
 def plan_holdout_split(games, cutoff, prop_counts=None, min_games=MIN_HOLDOUT_GAMES,
                        min_prop_rows=MIN_HOLDOUT_PROP_ROWS):
     """Plan the common holdout.
@@ -353,23 +310,12 @@ def plan_holdout_split(games, cutoff, prop_counts=None, min_games=MIN_HOLDOUT_GA
 
 def _prop_date_counts(datasets):
     """Per-prop, per-date row counts from the built prop datasets."""
-    counts = {}
-    for pt in PlayerPropModelTrainer.PROP_TYPES:
-        table = {}
-        if pt in datasets:
-            entry = datasets[pt]
-            if len(entry) >= 4:
-                meta = entry[3]
-                if meta is not None and "game_date" in meta.columns:
-                    for d, n in meta["game_date"].value_counts().items():
-                        table[str(d)[:10]] = int(n)
-        counts[pt] = table
-    return counts
+    return {
+        pt: {str(d)[:10]: int(n) for d, n in datasets[pt][3]["game_date"].value_counts().items()}
+        for pt in PlayerPropModelTrainer.PROP_TYPES
+    }
 
 
-# ---------------------------------------------------------------------------
-# Team holdout alignment between incumbent and candidate selections
-# ---------------------------------------------------------------------------
 def _align_team_holdout_selections(inc_sel, cand_sel):
     """Align two holdout team selections (same rows, possibly reordered).
 
@@ -415,9 +361,6 @@ def _align_team_holdout_selections(inc_sel, cand_sel):
            (X_cand, cand_y_w[cand_idx], cand_y_m[cand_idx], meta_cand)
 
 
-# ---------------------------------------------------------------------------
-# Staged validation helpers
-# ---------------------------------------------------------------------------
 def _record_data_max_date(models_dir, date):
     """Record `date` as data_max_date in both incumbent metadata files."""
     for name in (TEAM_META_FILENAME, PLAYER_META_FILENAME):
@@ -453,9 +396,6 @@ def _require_backup(backup):
     return backup
 
 
-# ---------------------------------------------------------------------------
-# Metrics
-# ---------------------------------------------------------------------------
 def team_eval_metrics(trainer, X, y_winner, y_margin):
     """Brier / margin error of `trainer` on the shared holdout team rows."""
     from sklearn.metrics import brier_score_loss
@@ -551,9 +491,6 @@ def evaluate_promotion(metrics_cand, metrics_inc, tol=1e-9):
     return (len(failures) == 0), failures
 
 
-# ---------------------------------------------------------------------------
-# Training (candidate pre-cutoff; refit full history)
-# ---------------------------------------------------------------------------
 _TEAM_PARAM_ATTRS = (
     "feature_params",
     "winner_lr_params",
@@ -575,15 +512,11 @@ def _snapshot_tuned_params(team_trainer, prop_trainer):
     cannot be trusted to still carry the tuned values.
     """
     team = {}
-    if team_trainer is not None:
-        for attr in _TEAM_PARAM_ATTRS:
-            if hasattr(team_trainer, attr):
-                team[attr] = copy.deepcopy(getattr(team_trainer, attr))
+    for attr in _TEAM_PARAM_ATTRS:
+        team[attr] = copy.deepcopy(getattr(team_trainer, attr))
     props = {}
-    if prop_trainer is not None:
-        for attr in _PROP_PARAM_ATTRS:
-            if hasattr(prop_trainer, attr):
-                props[attr] = copy.deepcopy(getattr(prop_trainer, attr))
+    for attr in _PROP_PARAM_ATTRS:
+        props[attr] = copy.deepcopy(getattr(prop_trainer, attr))
     return {"team": team, "props": props}
 
 
@@ -592,13 +525,11 @@ def _apply_tuned_params(team_trainer, prop_trainer, snapshot):
     if not snapshot:
         return
     team_params = snapshot.get("team") or {}
-    if team_trainer is not None:
-        for attr, value in team_params.items():
-            setattr(team_trainer, attr, copy.deepcopy(value))
+    for attr, value in team_params.items():
+        setattr(team_trainer, attr, copy.deepcopy(value))
     prop_params = snapshot.get("props") or {}
-    if prop_trainer is not None:
-        for attr, value in prop_params.items():
-            setattr(prop_trainer, attr, copy.deepcopy(value))
+    for attr, value in prop_params.items():
+        setattr(prop_trainer, attr, copy.deepcopy(value))
 
 
 def _fit_team_models(trainer, games_df, box_df, min_rows=MIN_TEAM_TRAIN_ROWS,
@@ -699,9 +630,6 @@ def refit_full_history(games_df, box_df, workdir, tuned_params=None):
     return team_trainer, prop_trainer
 
 
-# ---------------------------------------------------------------------------
-# Backup / publish (NFL and unrelated contents preserved)
-# ---------------------------------------------------------------------------
 def backup_active_models(models_dir, backup_dir):
     """Back up the active models using the existing dated-backup helper.
 
@@ -714,12 +642,6 @@ def backup_active_models(models_dir, backup_dir):
     return backup_existing_models(
         models_dir, backup_dir, prune=False, reuse_identical=True,
     )
-
-
-def publish_nba_models(staging_dir, models_dir):
-    """Require validation and rollback support for every publication."""
-    from model.nba_publish import publish_nba_models_safely
-    publish_nba_models_safely(staging_dir, models_dir)
 
 
 def _cv_summary(team, props):
@@ -751,12 +673,7 @@ def _team_holdout_selection(trainer, games_df, box_df, cutoff):
     sel = select_holdout_team_rows(X, y_w, y_m, meta, cutoff)
     if sel is None:
         raise ValueError("no holdout team rows after cutoff")
-    X_sel, y_w_sel, y_m_sel = sel
-    cutoff_str = _date_str(cutoff)
-    mask = np.asarray([str(d)[:10] > cutoff_str for d in meta["game_date"]])
-    idx = np.where(mask)[0]
-    meta_sel = meta.iloc[idx].reset_index(drop=True)
-    return X_sel, y_w_sel, y_m_sel, meta_sel
+    return sel
 
 
 def _evaluate_model_set(trainer, X, y_w, y_m, prop_selection, prop_trainer):
@@ -769,9 +686,6 @@ def _evaluate_model_set(trainer, X, y_w, y_m, prop_selection, prop_trainer):
     return metrics
 
 
-# ---------------------------------------------------------------------------
-# Orchestration
-# ---------------------------------------------------------------------------
 def _result_template():
     return {
         "decision": "rejected",
@@ -992,8 +906,3 @@ def _run_nba_promotion_gate(models_dir, backup_dir, games_df=None, box_df=None,
 # The guarded runner: the wrapper binds models_dir/backup_dir and then calls
 # the implementation with (models_dir, backup_dir, *args, **kwargs).
 run_nba_promotion_gate = guarded_training(_run_nba_promotion_gate)
-
-
-def run_promotion_gate(models_dir=None, backup_dir=None, **kwargs):
-    """Thin wrapper used by ``model/train_models.py``."""
-    return run_nba_promotion_gate(models_dir=models_dir, backup_dir=backup_dir, **kwargs)

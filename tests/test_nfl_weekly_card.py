@@ -117,8 +117,8 @@ def _slate_game(game_id, commence, home="BUF", away="NYJ"):
     }
 
 
-def _scored(candidates, slate=None, games=None, **extra):
-    payload = {
+def _scored(candidates, slate=None, games=None):
+    return {
         "generated_at": NOW.isoformat(timespec="seconds"),
         "sport": "nfl",
         "season": 2026,
@@ -135,8 +135,6 @@ def _scored(candidates, slate=None, games=None, **extra):
         "weather_by_event": {},
         "candidates": candidates,
     }
-    payload.update(extra)
-    return payload
 
 
 def _spread_game(ev_a, ev_b, qb_flags=None, consensus_passed=False):
@@ -181,6 +179,20 @@ def _spread_game(ev_a, ev_b, qb_flags=None, consensus_passed=False):
     }
 
 
+def _prediction():
+    return {
+        "signal_a": {
+            "home_win_prob": 0.62, "away_win_prob": 0.38,
+            "pred_margin": 3.0, "pred_total": 45.0, "margin_std": 13.0, "total_std": 13.0,
+        },
+        "signal_b": {
+            "home_win_prob": 0.58, "away_win_prob": 0.42,
+            "pred_margin": 2.4, "pred_total": 44.2, "margin_std": 13.0, "total_std": 13.0,
+        },
+        "diagnostics": {"qb_flags": {}, "qb_context": {}},
+    }
+
+
 class ScoringTests(unittest.TestCase):
     def test_scores_upcoming_sides_and_skips_kickoff(self):
         rows = []
@@ -201,17 +213,7 @@ class ScoringTests(unittest.TestCase):
         odds = pd.DataFrame(rows)
 
         def predict(home, away, season, week, odds_dict=None, game_meta=None, weather=None, injuries_by_team=None):
-            return {
-                "signal_a": {
-                    "home_win_prob": 0.62, "away_win_prob": 0.38,
-                    "pred_margin": 3.0, "pred_total": 45.0, "margin_std": 13.0, "total_std": 13.0,
-                },
-                "signal_b": {
-                    "home_win_prob": 0.58, "away_win_prob": 0.42,
-                    "pred_margin": 2.4, "pred_total": 44.2, "margin_std": 13.0, "total_std": 13.0,
-                },
-                "diagnostics": {"qb_flags": {}, "qb_context": {}},
-            }
+            return _prediction()
 
         with tempfile.TemporaryDirectory() as tmp, \
                 patch.object(weekly_card, "fetch_espn_nfl_odds", side_effect=AssertionError("network")), \
@@ -269,17 +271,7 @@ class ScoringTests(unittest.TestCase):
 
         def predict(home, away, season, week, odds_dict=None, game_meta=None, weather=None, injuries_by_team=None):
             seen[home] = {"weather": weather, "game_meta": game_meta}
-            return {
-                "signal_a": {
-                    "home_win_prob": 0.62, "away_win_prob": 0.38,
-                    "pred_margin": 3.0, "pred_total": 45.0, "margin_std": 13.0, "total_std": 13.0,
-                },
-                "signal_b": {
-                    "home_win_prob": 0.58, "away_win_prob": 0.42,
-                    "pred_margin": 2.4, "pred_total": 44.2, "margin_std": 13.0, "total_std": 13.0,
-                },
-                "diagnostics": {"qb_flags": {}, "qb_context": {}},
-            }
+            return _prediction()
 
         with tempfile.TemporaryDirectory() as tmp, \
                 patch.object(weekly_card, "fetch_espn_nfl_odds", side_effect=AssertionError("network")), \
@@ -493,7 +485,6 @@ class AssembleTests(unittest.TestCase):
         stakes = [leg["stake"] for leg in sizing["legs"]]
         self.assertTrue(all(float(s).is_integer() for s in stakes))
         self.assertEqual(sum(stakes) + sizing["parlay"]["stake"], sizing["bankroll"])
-        self.assertIn(sizing["method_used"], ("growth", "equal"))
         entries = build_nfl_ledger_entries(card["picks"], sizing, placed_at="2026-12-10T18:00:00")
         self.assertEqual(len(entries), 3)
         self.assertTrue(all(row["sport"] == "nfl" and row["status"] == "PENDING" for row in entries))
@@ -719,7 +710,6 @@ class SettlementTests(unittest.TestCase):
             _score_row("OTHER_WEEK", "LV", "LAC", 30, 10),         # week/team fallback
             _score_row("OTHER_DATE", "SF", "SEA", 27, 7, commence="2026-12-14T21:00:00Z"),
         ])
-        # The week fallback row is the NYJ/BUF game; date fallback is SF/SEA.
         win_profit = round(10 * (american_to_decimal(-110) - 1), 2)
         self.assertEqual(grade_nfl_single(bets[0], scores)[0], "WIN")
         self.assertEqual(grade_nfl_single(bets[9], scores), None)

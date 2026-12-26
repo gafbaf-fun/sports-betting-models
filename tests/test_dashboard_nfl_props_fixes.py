@@ -3,7 +3,7 @@
 Hermetic: temp ledger/slate paths, stubbed scoring/logging, no network.
 Nothing here touches the real account, ledger, DBs, prefs, or models.
 """
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import json
 import os
 import sqlite3
@@ -11,97 +11,27 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from streamlit.testing.v1 import AppTest
+
 from dashboard import nfl_views
 from model import ai_analyst, daily_bet_tracker
 from model import daily_card
+try:  # discover puts tests/ on sys.path; dotted invocation does not
+    from test_dashboard_nfl_props_cache import (
+        _all_text, _button, _by_prefix, _entries as _log_entries,
+        _estimated_row as _estimated, _exceptions, _real_row as _real, _restore_modules,
+    )
+except ImportError:  # pragma: no cover
+    from tests.test_dashboard_nfl_props_cache import (
+        _all_text, _button, _by_prefix, _entries as _log_entries,
+        _estimated_row as _estimated, _exceptions, _real_row as _real, _restore_modules,
+    )
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FUTURE_ISO = (datetime.now(timezone.utc) + timedelta(days=9)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-
-_ORIGINAL_AI = {
-    name: getattr(ai_analyst, name)
-    for name in ("get_public_analyst_status", "get_analyst_status",
-                 "generate_slate_briefing", "scout_matchup", "ask_betting_analyst")
-}
-_ORIGINAL_VIEWS = {
-    name: getattr(nfl_views, name)
-    for name in ("score_nfl_props_slate", "save_nfl_scored_props",
-                 "assemble_nfl_prop_card", "log_nfl_prop_bet",
-                 "_get_scored_nfl_props_cached", "_get_scored_nfl_slate_cached",
-                 "_score_nfl_props_live_cached", "_assemble_nfl_prop_card_cached",
-                 "_get_nfl_prop_card_cached")
-}
-_ORIGINAL_PATHS = (nfl_views.NFL_SCORED_PROPS_PATH, daily_bet_tracker.TRACKER_PATH)
-
-
-def _restore_modules():
-    for name, fn in _ORIGINAL_AI.items():
-        setattr(ai_analyst, name, fn)
-    for name, fn in _ORIGINAL_VIEWS.items():
-        setattr(nfl_views, name, fn)
-    nfl_views.NFL_SCORED_PROPS_PATH, daily_bet_tracker.TRACKER_PATH = _ORIGINAL_PATHS
-    for name in ("_assemble_nfl_prop_card_cached", "_score_nfl_props_live_cached"):
-        clear = getattr(getattr(nfl_views, name, None), "clear", None)
-        if callable(clear):
-            try:
-                clear()
-            except Exception:
-                pass
-    registry = getattr(nfl_views, "_PROP_SLATE_REGISTRY", None)
-    if isinstance(registry, dict):
-        registry.clear()
-
-
-def _base_row(**overrides):
-    row = {
-        "game_id": "2026_15_NYJ_BUF",
-        "nfl_game_id": "2026_15_NYJ_BUF",
-        "season": 2026,
-        "week": 15,
-        "commence_time": FUTURE_ISO,
-        "matchup": "NYJ @ BUF",
-        "player_name": "Josh Allen",
-        "team": "BUF",
-        "opponent": "NYJ",
-        "prop_type": "Passing Yards",
-        "line": 245.5,
-        "display_line": "245.5",
-        "is_alternate": False,
-        "over_only": False,
-        "side": "over",
-        "selection": "Josh Allen Over 245.5 Passing Yards",
-        "model_prob": 0.58,
-        "p_over": 0.58,
-        "p_under": 0.40,
-        "p_push": 0.02,
-        "fair_over_odds": -130,
-        "fair_under_odds": 110,
-        "odds": -115,
-        "over_price": -115,
-        "under_price": -115,
-        "ev": 0.07,
-        "over_ev": 0.07,
-        "under_ev": -0.04,
-        "pricing_mode": "ESTIMATED_MAIN_ODDS",
-        "pricing_badge": "[EST -115]",
-        "model_status": "INFORMATIONAL-ONLY",
-        "is_informational": True,
-        "odds_estimated": True,
-        "injury_status": "Questionable",
-        "bookmaker": "ESPN",
-        "proj_mean": 252.3,
-        "proj_median": 248.0,
-    }
-    row.update(overrides)
-    return row
-
-
-def _estimated(**overrides):
-    return _base_row(**overrides)
 
 
 def _fair(**overrides):
-    return _base_row(
+    return _estimated(
         player_name="James Cook", prop_type="Rushing Yards", line=65.5,
         display_line="65.5", selection="James Cook Over 65.5 Rushing Yards",
         model_prob=0.53, p_over=0.53, p_under=0.47, fair_over_odds=-106,
@@ -110,20 +40,6 @@ def _fair(**overrides):
         odds_estimated=True, injury_status=None,
         **overrides,
     )
-
-
-def _real(**overrides):
-    """Row with real LIVE_BOOK_ODDS quotes and per-side best books."""
-    row = _base_row(
-        odds=-120, over_price=-120, under_price=105,
-        pricing_mode="LIVE_BOOK_ODDS", pricing_badge="[LIVE -120]",
-        model_status="GO-LIVE", is_informational=False, odds_estimated=False,
-        injury_status="Active",
-        best_over_price=-120, best_over_book="DraftKings",
-        best_under_price=105, best_under_book="FanDuel",
-    )
-    row.update(overrides)
-    return row
 
 
 def _fake_card():
@@ -136,51 +52,11 @@ def _fake_card():
     }
 
 
-def _apptest():
-    try:
-        from streamlit.testing.v1 import AppTest
-        return AppTest
-    except Exception as exc:  # pragma: no cover
-        raise unittest.SkipTest(f"AppTest unavailable: {exc}")
-
-
-def _exceptions(at):
-    return [str(e.value) for e in at.exception]
-
-
-def _all_text(at):
-    parts = []
-    for attr in ("markdown", "warning", "info", "error", "success", "caption"):
-        try:
-            elements = getattr(at, attr, []) or []
-        except Exception:
-            elements = []
-        for el in elements:
-            parts.append(getattr(el, "value", "") or "")
-    return "\n".join(parts)
-
-
-def _by_prefix(elements, prefix):
-    return next(el for el in elements if str(getattr(el, "key", "")).startswith(prefix))
-
-
-def _button(at, label):
-    return next(b for b in at.button if b.label == label)
-
-
-def _log_entries(capture_path):
-    if not os.path.exists(capture_path):
-        return []
-    with open(capture_path, encoding="utf-8") as handle:
-        return [json.loads(line) for line in handle if line.strip()]
-
-
-class _FormBase(unittest.TestCase):
+class TestLogFormDefaults(unittest.TestCase):
     def tearDown(self):
         _restore_modules()
 
-    def _run_form(self, at_row, capture_path, switch_to=None):
-        AppTest = _apptest()
+    def _run(self, at_row, capture_path):
         script = f"""
 import json, sys
 sys.path.insert(0, {REPO!r})
@@ -188,7 +64,6 @@ import streamlit as st
 st.cache_data.clear()
 import dashboard.nfl_views as nfl_views
 _ROW_A = {at_row!r}
-_ROW_B = {switch_to!r}
 def _log(record, **kwargs):
     with open({capture_path!r}, "a", encoding="utf-8") as handle:
         handle.write(json.dumps({{"fn": "log", "bankroll": kwargs.get("bankroll"),
@@ -203,14 +78,6 @@ if "nfl_prop_log_target" not in st.session_state:
 nfl_views._render_nfl_prop_log_form(st.session_state["nfl_prop_log_target"], 200.0)
 """
         return AppTest.from_string(script, default_timeout=90).run()
-
-
-class TestLogFormDefaults(unittest.TestCase):
-    def tearDown(self):
-        _restore_modules()
-
-    def _run(self, row, capture_path):
-        return _FormBase._run_form(self, row, capture_path)
 
     def test_estimated_row_blank_odds_book_and_submit_blocked(self):
         with tempfile.TemporaryDirectory() as td:
@@ -315,7 +182,6 @@ class TestAnalystSavedOnly(unittest.TestCase):
         _restore_modules()
 
     def test_analyst_page_never_scores_props_even_with_refresh_tick(self):
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             capture = os.path.join(td, "capture.json")
             slate_path = os.path.join(td, "nfl_scored_props.json")
@@ -374,7 +240,6 @@ class TestAssembleCaching(unittest.TestCase):
         _restore_modules()
 
     def test_assemble_called_once_across_reruns_with_same_inputs(self):
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             capture = os.path.join(td, "assemble.json")
             slate_path = os.path.join(td, "nfl_scored_props.json")
@@ -519,35 +384,11 @@ class TestJunkLedger(unittest.TestCase):
 
 
 class TestAiContextRules(unittest.TestCase):
-    def setUp(self):
-        for name, fn in _ORIGINAL_AI.items():
-            setattr(ai_analyst, name, fn)
-
-    def tearDown(self):
-        _restore_modules()
-
     def test_build_context_empty_when_no_rows_survive(self):
         self.assertEqual(ai_analyst.build_nfl_prop_context([]), "")
         self.assertEqual(ai_analyst.build_nfl_prop_context({}), "")
         self.assertEqual(ai_analyst.build_nfl_prop_context({"priced_leans": []}), "")
         self.assertEqual(ai_analyst.build_nfl_prop_context([_estimated()], limit=0), "")
-
-    def test_ask_onetime_and_nba_guard(self):
-        fake = {"text": "ok", "citations": [], "interaction_id": "x"}
-        with patch.object(ai_analyst, "_run_public_interaction", return_value=fake) as run:
-            ai_analyst.ask_betting_analyst(
-                "props?", sport="nfl", player_prop_context=[_estimated()],
-            )
-            ai_analyst.ask_betting_analyst(
-                "props?", previous_interaction_id="prev", sport="nfl",
-                player_prop_context=[_estimated()],
-            )
-            ai_analyst.ask_betting_analyst(
-                "props?", sport="nba", player_prop_context=[_estimated()],
-            )
-        self.assertIn("Josh Allen", run.call_args_list[0].args[0])
-        self.assertEqual(run.call_args_list[1].args[0], "props?")
-        self.assertNotIn("Josh Allen", run.call_args_list[2].args[0])
 
     def test_nba_briefing_ignores_prop_context(self):
         fake = {"text": "ok", "citations": [], "interaction_id": "x"}

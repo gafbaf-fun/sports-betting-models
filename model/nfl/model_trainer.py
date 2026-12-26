@@ -28,7 +28,7 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 import config  # noqa: E402
-from model.nfl.feature_store import NFL_SPREAD_FEATURES, NFL_TOTAL_FEATURES  # noqa: E402
+from model.nfl.feature_store import NFL_SPREAD_FEATURES, NFL_TOTAL_FEATURES, _finite  # noqa: E402
 from model.nfl.key_numbers import (  # noqa: E402
     DEFAULT_KEY_WEIGHTS,
     DEFAULT_MARGIN_STD,
@@ -182,10 +182,7 @@ def _optimize_simplex_weights(pred_matrix, y_true, objective="rmse"):
     if not np.isfinite(w).all() or w.sum() <= 0:
         return equal
     w = w / w.sum()
-    try:
-        if obj(w) > obj(equal) + 1e-8:
-            return equal
-    except ValueError:
+    if obj(w) > obj(equal) + 1e-8:
         return equal
     return w
 
@@ -292,17 +289,6 @@ def _concat_score(pairs, y):
     return _rmse(actual, pred)
 
 
-def _tune_alpha(kind, alphas, folds, y):
-    best_alpha, best_rmse = float(alphas[0]), float("inf")
-    best_pairs = None
-    for alpha in alphas:
-        pairs = _oof_scaled(kind, alpha, folds)
-        rmse = _concat_score(pairs, y)
-        if rmse < best_rmse - 1e-9 or (abs(rmse - best_rmse) <= 1e-9 and alpha > best_alpha):
-            best_alpha, best_rmse, best_pairs = float(alpha), float(rmse), pairs
-    return best_alpha, best_rmse, best_pairs
-
-
 def _nested_alpha_pairs(kind, alphas, folds, y):
     """Strictly nested alpha selection (no within-fit selection optimism).
 
@@ -315,10 +301,7 @@ def _nested_alpha_pairs(kind, alphas, folds, y):
     cache = {alpha: _oof_scaled(kind, alpha, folds) for alpha in alphas}
 
     def best_on(fold_ids):
-        fold_ids = list(fold_ids)
         best_alpha, best_rmse = None, float("inf")
-        if not fold_ids:
-            return default_alpha, float("nan")
         for alpha in alphas:
             rmse = _concat_score([cache[alpha][j] for j in fold_ids], y)
             if best_alpha is None or rmse < best_rmse - 1e-9 or (
@@ -374,8 +357,6 @@ def _nested_regression_oof(n, folded, y):
     Production weights are fit on every out-of-fold row.
     """
     oof = np.full(n, np.nan)
-    if not folded:
-        return oof, np.ones(1)
     k = folded[0][1].shape[1]
     for i, (idx, mat) in enumerate(folded):
         if i == 0:
@@ -415,59 +396,40 @@ def _margin_win_prob(pred_margin, residual_std, key_weights):
         return 0.5
 
 
-def _safe_dist_margin(actual, predicted):
+def _safe_dist(actual, predicted, fit, default_std, weights_key, default_weights):
     mask = np.isfinite(actual) & np.isfinite(predicted)
     actual = np.asarray(actual, dtype=float)[mask]
     predicted = np.asarray(predicted, dtype=float)[mask]
     if len(actual) >= 50:
         try:
-            return fit_margin_distribution(actual, predicted)
+            return fit(actual, predicted)
         except (ValueError, ArithmeticError):
             pass
     if len(actual) == 0:
-        sigma = DEFAULT_MARGIN_STD
-        rmse = None
-        bias = 0.0
+        sigma, rmse, bias = default_std, None, 0.0
     else:
         resid = actual - predicted
-        sigma = float(np.std(resid, ddof=1)) if len(actual) > 2 else DEFAULT_MARGIN_STD
-        sigma = float(max(sigma, 1.0))
+        sigma = float(max(np.std(resid, ddof=1) if len(actual) > 2 else default_std, 1.0))
         rmse = float(np.sqrt(np.mean(resid ** 2)))
         bias = float(np.mean(resid))
     return {
         "residual_std": sigma,
-        "key_weights": {int(k): float(v) for k, v in DEFAULT_KEY_WEIGHTS.items()},
+        weights_key: {int(k): float(v) for k, v in default_weights.items()},
         "bias": bias,
         "rmse": rmse,
         "n_games": int(len(actual)),
         "fallback": True,
     }
+
+
+def _safe_dist_margin(actual, predicted):
+    return _safe_dist(actual, predicted, fit_margin_distribution, DEFAULT_MARGIN_STD,
+                      "key_weights", DEFAULT_KEY_WEIGHTS)
 
 
 def _safe_dist_total(actual, predicted):
-    mask = np.isfinite(actual) & np.isfinite(predicted)
-    actual = np.asarray(actual, dtype=float)[mask]
-    predicted = np.asarray(predicted, dtype=float)[mask]
-    if len(actual) >= 50:
-        try:
-            return fit_total_distribution(actual, predicted)
-        except (ValueError, ArithmeticError):
-            pass
-    if len(actual) == 0:
-        sigma, rmse, bias = DEFAULT_TOTAL_STD, None, 0.0
-    else:
-        resid = actual - predicted
-        sigma = float(max(np.std(resid, ddof=1) if len(actual) > 2 else DEFAULT_TOTAL_STD, 1.0))
-        rmse = float(np.sqrt(np.mean(resid ** 2)))
-        bias = float(np.mean(resid))
-    return {
-        "residual_std": sigma,
-        "integer_weights": {},
-        "bias": bias,
-        "rmse": rmse,
-        "n_games": int(len(actual)),
-        "fallback": True,
-    }
+    return _safe_dist(actual, predicted, fit_total_distribution, DEFAULT_TOTAL_STD,
+                      "integer_weights", {})
 
 
 def _weight_dict(weights):
@@ -572,7 +534,7 @@ class NFLSignalATrainer:
             home_oof = self._fit_winner(
                 x_spread, y_win, seasons, splits, elo_margin, elo_wp, margin_oof, y_margin=y_margin,
             )
-        self._finalize_metrics(y_win, y_margin, y_total, margin_oof, total_oof, home_oof)
+        self._finalize_metrics(y_margin, y_total, margin_oof, total_oof)
         self.is_trained = True
         self._log(
             "[signal A] OOF winner acc={acc:.1%} brier={brier:.4f} logloss={ll:.4f} ece={ece:.4f} | "
@@ -659,7 +621,7 @@ class NFLSignalATrainer:
         )
         return oof, weights
 
-    def _fit_winner(self, x, y_win, seasons, splits, elo_margin, elo_wp, margin_oof, y_margin=None):
+    def _fit_winner(self, x, y_win, seasons, splits, elo_margin, elo_wp, margin_oof, y_margin):
         self._log("[signal A] fitting winner ensemble")
         valid = np.isfinite(y_win)
         y_bin = np.where(valid, y_win, 0.0)
@@ -700,10 +662,7 @@ class NFLSignalATrainer:
         default_c = float(LOGREG_C[len(LOGREG_C) // 2])
 
         def _best_c(fold_ids):
-            fold_ids = list(fold_ids)
             best = (default_c, float("inf"))
-            if not fold_ids:
-                return best
             for c_value, pairs in c_cache.items():
                 probs = np.clip(np.concatenate([pairs[j][1] for j in fold_ids]), 1e-5, 1 - 1e-5)
                 actual = np.concatenate([y_bin[pairs[j][0]].astype(int) for j in fold_ids])
@@ -746,7 +705,7 @@ class NFLSignalATrainer:
             # Fold-specific margin distribution fit only on earlier folds' OOF
             # margins (no peeking at this fold's residual spread).
             std, key_weights = DEFAULT_MARGIN_STD, DEFAULT_KEY_WEIGHTS
-            if y_margin is not None and fold["k"] > 0:
+            if fold["k"] > 0:
                 prior_rows = np.concatenate([splits[j][1] for j in range(fold["k"])])
                 y_prior = np.asarray(y_margin, dtype=float)[prior_rows]
                 m_prior = np.asarray(margin_oof, dtype=float)[prior_rows]
@@ -755,9 +714,6 @@ class NFLSignalATrainer:
                     dist = _safe_dist_margin(y_prior[ok], m_prior[ok])
                     std = float(dist["residual_std"])
                     key_weights = dist.get("key_weights") or DEFAULT_KEY_WEIGHTS
-            elif y_margin is None:
-                std = float(self.margin_dist["residual_std"])
-                key_weights = self.margin_dist.get("key_weights")
             elo_pairs.append((te, elo_wp[te]))
             implied = np.array([
                 _margin_win_prob(
@@ -816,17 +772,12 @@ class NFLSignalATrainer:
         )
         return oof
 
-    def _finalize_metrics(self, y_win, y_margin, y_total, margin_oof, total_oof, home_oof):
+    def _finalize_metrics(self, y_margin, y_total, margin_oof, total_oof):
         m_mask = np.isfinite(margin_oof) & np.isfinite(y_margin)
         t_mask = np.isfinite(total_oof) & np.isfinite(y_total)
-        nested_p, nested_y = getattr(self, "_winner_nested", ([], []))
-        if nested_p:
-            probs = np.concatenate(nested_p)
-            labels = np.concatenate(nested_y)
-        else:
-            w_mask = np.isfinite(home_oof) & np.isfinite(y_win)
-            probs = home_oof[w_mask]
-            labels = y_win[w_mask]
+        nested_p, nested_y = self._winner_nested
+        probs = np.concatenate(nested_p)
+        labels = np.concatenate(nested_y)
         metrics = {
             "n_games": int(len(y_margin)),
             "margin_n": int(m_mask.sum()),
@@ -858,22 +809,9 @@ class NFLSignalATrainer:
         if not self.is_trained:
             raise RuntimeError("NFLSignalATrainer is not trained")
         features = features_dict or {}
-        if elo_expected_margin is None:
-            elo_expected_margin = features.get("elo_expected_margin", 0.0)
-        if elo_win_prob is None:
-            elo_win_prob = features.get("elo_win_prob", 0.5)
-        try:
-            elo_m = float(0.0 if elo_expected_margin is None else elo_expected_margin)
-        except (TypeError, ValueError):
-            elo_m = 0.0
-        if not np.isfinite(elo_m):
-            elo_m = 0.0
-        try:
-            elo_p = float(0.5 if elo_win_prob is None else elo_win_prob)
-        except (TypeError, ValueError):
-            elo_p = 0.5
-        if not np.isfinite(elo_p):
-            elo_p = 0.5
+        elo_m = _finite(
+            features.get("elo_expected_margin") if elo_expected_margin is None else elo_expected_margin, 0.0)
+        elo_p = _finite(features.get("elo_win_prob") if elo_win_prob is None else elo_win_prob, 0.5)
         elo_p = float(np.clip(elo_p, 1e-4, 1.0 - 1e-4))
 
         x_spread = _row_vector(features, self.spread_columns)

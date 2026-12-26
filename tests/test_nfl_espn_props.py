@@ -33,7 +33,7 @@ from model.nfl.clv_tracker import capture_nfl_odds_snapshot
 from model.nfl.data_sync import normalize_nfl_player_name
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SAMPLE_PATH = os.path.join(ROOT, "data", "nfl_cache", "espn_props_probe_sample.json")
+SAMPLE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "espn_props_probe_sample.json")
 
 COUSINS_REF = (
     "http://sports.core.api.espn.com/v2/sports/football/leagues/nfl/"
@@ -232,9 +232,6 @@ class TestEspnPropParsing(unittest.TestCase):
         self.assertIsNone(first["open_line"])  # ESPN open.target is ladder anchor, not rung open
         self.assertEqual(set(by_line), {159.5, 169.5, 179.5})
         # "160+" hits iff actual >= 160 iff actual > 159.5 (no off-by-one).
-        self.assertTrue(160 > first["line"])
-        self.assertFalse(159 > first["line"])
-        self.assertFalse(160 > 160.5)
 
     def test_anytime_td_and_team_dst_excluded(self):
         items = self.sample["prop_samples_min_at_ne"]["31::Anytime Touchdown Scorer"]
@@ -534,58 +531,42 @@ class TestOddsApiProps(unittest.TestCase):
 
 class TestUnifiedFetch(unittest.TestCase):
     def _with_patches(self, config_source, key):
-        return (
+        for patcher in (
             patch.object(m, "ODDS_API_KEY", key),
             patch.object(m.config, "ODDS_API_KEY", key),
             patch.dict(os.environ, {"ODDS_API_KEY": key or ""}),
             patch.object(m, "ODDS_SOURCE", config_source),
             patch.object(m.config, "ODDS_SOURCE", config_source),
-        )
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_auto_espn_when_source_is_espn_even_with_key(self):
         empty = pd.DataFrame(columns=m.NFL_PROP_COLUMNS)
-        patches = self._with_patches("espn", "valid-test-key")
-        for p in patches:
-            p.start()
-        try:
-            with patch.object(m, "fetch_espn_nfl_props", return_value=(empty, "ESPN Free")) as espn_fetch, \
-                 patch.object(m, "fetch_odds_api_nfl_props") as odds_fetch:
-                df, label = m.fetch_nfl_player_props(source="auto")
-        finally:
-            for p in reversed(patches):
-                p.stop()
+        self._with_patches("espn", "valid-test-key")
+        with patch.object(m, "fetch_espn_nfl_props", return_value=(empty, "ESPN Free")) as espn_fetch, \
+             patch.object(m, "fetch_odds_api_nfl_props") as odds_fetch:
+            df, label = m.fetch_nfl_player_props(source="auto")
         espn_fetch.assert_called_once()
         odds_fetch.assert_not_called()
         self.assertEqual(label, "ESPN Free")
 
     def test_auto_odds_api_when_key_valid_and_source_not_espn(self):
         empty = pd.DataFrame(columns=m.NFL_PROP_COLUMNS)
-        patches = self._with_patches("odds_api", "valid-test-key")
-        for p in patches:
-            p.start()
-        try:
-            with patch.object(m, "fetch_espn_nfl_props") as espn_fetch, \
-                 patch.object(m, "fetch_odds_api_nfl_props", return_value=(empty, "The Odds API")) as odds_fetch:
-                df, label = m.fetch_nfl_player_props(source="auto")
-        finally:
-            for p in reversed(patches):
-                p.stop()
+        self._with_patches("odds_api", "valid-test-key")
+        with patch.object(m, "fetch_espn_nfl_props") as espn_fetch, \
+             patch.object(m, "fetch_odds_api_nfl_props", return_value=(empty, "The Odds API")) as odds_fetch:
+            df, label = m.fetch_nfl_player_props(source="auto")
         odds_fetch.assert_called_once()
         espn_fetch.assert_not_called()
         self.assertEqual(label, "The Odds API")
 
     def test_auto_espn_when_key_is_placeholder(self):
         empty = pd.DataFrame(columns=m.NFL_PROP_COLUMNS)
-        patches = self._with_patches("odds_api", "your_odds_api_key_here")
-        for p in patches:
-            p.start()
-        try:
-            with patch.object(m, "fetch_espn_nfl_props", return_value=(empty, "ESPN Free")) as espn_fetch, \
-                 patch.object(m, "fetch_odds_api_nfl_props") as odds_fetch:
-                df, label = m.fetch_nfl_player_props(source="auto", api_key="your_odds_api_key_here")
-        finally:
-            for p in reversed(patches):
-                p.stop()
+        self._with_patches("odds_api", "your_odds_api_key_here")
+        with patch.object(m, "fetch_espn_nfl_props", return_value=(empty, "ESPN Free")) as espn_fetch, \
+             patch.object(m, "fetch_odds_api_nfl_props") as odds_fetch:
+            df, label = m.fetch_nfl_player_props(source="auto", api_key="your_odds_api_key_here")
         espn_fetch.assert_called_once()
         odds_fetch.assert_not_called()
 
@@ -1329,7 +1310,6 @@ class TestAuditM2PregameGateAndNow(unittest.TestCase):
             self.assertEqual(df.attrs.get("rows_saved"), 1)
 
     def test_clv_with_props_passes_source_now_and_uses_rows_saved(self):
-        from model.nfl.clv_tracker import capture_nfl_odds_snapshot as capture
         props = pd.DataFrame([_prop_row()], columns=m.NFL_PROP_COLUMNS)
         props.attrs["rows_saved"] = 7
         odds = pd.DataFrame([_clv_odds_row("spreads")])
@@ -1337,7 +1317,7 @@ class TestAuditM2PregameGateAndNow(unittest.TestCase):
             db = os.path.join(tmp, "nfl.db")
             with patch("model.nfl.clv_tracker.fetch_nfl_player_props",
                        return_value=(props, "ESPN Free")) as fetch_props:
-                summary = capture(
+                summary = capture_nfl_odds_snapshot(
                     odds_df=odds, db_path=db, now=NOW,
                     with_predictions=False, with_props=True,
                 )
@@ -1347,7 +1327,6 @@ class TestAuditM2PregameGateAndNow(unittest.TestCase):
             self.assertEqual(summary["prop_rows_saved"], 7)
 
     def test_clv_fallback_count_excludes_unresolved_and_stub_rows(self):
-        from model.nfl.clv_tracker import capture_nfl_odds_snapshot as capture
         rows = [
             _prop_row(line=1.5, commence_time="2026-12-15T01:15:00Z"),
             _prop_row(line=2.5, player_id=None, commence_time="2026-12-15T01:15:00Z"),
@@ -1360,14 +1339,13 @@ class TestAuditM2PregameGateAndNow(unittest.TestCase):
             db = os.path.join(tmp, "nfl.db")
             with patch("model.nfl.clv_tracker.fetch_nfl_player_props",
                        return_value=(props, "ESPN Free")):
-                summary = capture(
+                summary = capture_nfl_odds_snapshot(
                     odds_df=odds, db_path=db, now=NOW,
                     with_predictions=False, with_props=True,
                 )
             self.assertEqual(summary["prop_rows_saved"], 1)
 
     def test_clv_postseason_week_translated_for_props_call(self):
-        from model.nfl.clv_tracker import capture_nfl_odds_snapshot as capture
         odds = pd.DataFrame([_clv_odds_row(
             "spreads", season=2026, week=22, game_id="2026_22_SEA_NE",
             espn_event_id="999", commence_time="2027-02-01T01:00:00Z",
@@ -1377,7 +1355,7 @@ class TestAuditM2PregameGateAndNow(unittest.TestCase):
             db = os.path.join(tmp, "nfl.db")
             with patch("model.nfl.clv_tracker.fetch_nfl_player_props",
                        return_value=(empty, "ESPN Free")) as fetch_props:
-                capture(
+                capture_nfl_odds_snapshot(
                     odds_df=odds, db_path=db, now=NOW, season_type=None,
                     with_predictions=False, with_props=True,
                 )
@@ -1483,16 +1461,7 @@ class TestAuditM3OddsApiWeekAndQuota(unittest.TestCase):
                     "home_team": "New England Patriots", "away_team": "Minnesota Vikings",
                 }]
             if "/events/ev1/odds/" in url:
-                return [{
-                    "id": "ev1", "commence_time": "2026-12-13T18:00:00Z",
-                    "home_team": "New England Patriots", "away_team": "Minnesota Vikings",
-                    "bookmakers": [{"key": "draftkings", "title": "DraftKings", "markets": [
-                        {"key": "player_pass_yds", "outcomes": [
-                            {"name": "Over", "description": "Kirk Cousins", "price": -115, "point": 236.5},
-                            {"name": "Under", "description": "Kirk Cousins", "price": -105, "point": 236.5},
-                        ]},
-                    ]}],
-                }]
+                return [self._odds_event("ev1", "2026-12-13T18:00:00Z")]
             raise AssertionError(f"unexpected url {url}")
 
         with tempfile.TemporaryDirectory() as tmp:

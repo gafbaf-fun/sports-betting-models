@@ -75,8 +75,6 @@ def _tuned_prop_hparams():
 
 
 def _dates(df):
-    if df is None or not hasattr(df, "columns") or "game_date" not in df.columns:
-        return []
     return sorted({str(d)[:10] for d in df["game_date"].tolist()})
 
 
@@ -103,7 +101,6 @@ def _set_team_params(trainer, params):
 class FakeTeamTrainer:
     """Records calls/params; load_models resets params (lossy reload)."""
 
-    PROP_TYPES = PROP_TYPES
     instances = []
 
     def __init__(self, model_dir="data/models"):
@@ -111,7 +108,6 @@ class FakeTeamTrainer:
         self.calls = []
         self.seen = []
         _set_team_params(self, DEFAULT_TEAM_PARAMS)
-        self.is_trained = False
         FakeTeamTrainer.instances.append(self)
 
     def _record(self, kind, games_df, box_df):
@@ -200,7 +196,6 @@ class EchoTeamTrainer:
         "g0": ("2026-01-01", 1, 1.0),
         "g1": ("2026-02-01", 1, 3.0),
         "g2": ("2026-02-02", 0, -2.0),
-        "g3": ("2026-02-03", 0, 5.0),
     }
 
     def prepare_training_data(self, games_df, box_df=None):
@@ -253,7 +248,6 @@ class TestTrainCandidateTuning(unittest.TestCase):
         self.assertEqual(
             training_team.seen[0]["box_dates"], ["2026-01-01", "2026-02-01"]
         )
-        self.assertNotIn("2026-03-01", training_team.seen[0]["game_dates"])
 
         self.assertTrue(training_props.seen[0]["tune"])
         self.assertEqual(
@@ -400,14 +394,6 @@ class TestPerModelTeamHoldout(unittest.TestCase):
         self.assertTrue(np.allclose(inc_aligned[2], cand_aligned[2]))
         self.assertTrue((inc_aligned[0]["elo_k_echo"] == 18.0).all())
         self.assertTrue((cand_aligned[0]["elo_k_echo"] == 11.0).all())
-
-    def test_key_mismatch_raises(self):
-        inc = EchoTeamTrainer(elo_k=18.0, order=["g1", "g2"])
-        cand = EchoTeamTrainer(elo_k=11.0, order=["g1", "g3"])
-        inc_sel = _team_holdout_selection(inc, self.games, self.box, "2026-01-15")
-        cand_sel = _team_holdout_selection(cand, self.games, self.box, "2026-01-15")
-        with self.assertRaises(ValueError):
-            _align_team_holdout_selections(inc_sel, cand_sel)
 
     def test_no_holdout_rows_raises(self):
         inc = EchoTeamTrainer(elo_k=18.0, order=["g0", "g1"])

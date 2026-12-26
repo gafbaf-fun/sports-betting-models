@@ -135,11 +135,8 @@ class PropLoggingTests(unittest.TestCase):
 
     def test_default_tracker_uses_owned_connection(self):
         db = self.path.with_suffix(".db")
-        # Default-path logging reads the real account balance for the weekly
-        # cap (finding 5) and now fails closed when it is unavailable
-        # (Milestone 3 polish 1a: a None balance raises instead of skipping
-        # the cap; polish 1b also needs a resolvable season/week). Pin a
-        # resolvable balance and season/week so this stays hermetic.
+        # Default-path logging fails closed without a balance and season/week
+        # for the weekly cap; pin both so this stays hermetic.
         with patch("model.daily_bet_tracker.TRACKER_PATH", self.path), patch(
                 "model.account.get_balance", return_value=1000.0), patch(
                 "model.database.get_connection", side_effect=lambda: sqlite3.connect(db)):

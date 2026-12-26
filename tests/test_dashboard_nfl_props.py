@@ -4,78 +4,30 @@ Hermetic by construction: temp ledger/slate paths, mocked ESPN scoring and
 mocked ledger writes. Nothing here touches data/account.json,
 data/bet_tracker.json, the SQLite DBs, dashboard prefs, or data/models/.
 """
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import json
 import os
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from streamlit.testing.v1 import AppTest
+
 from dashboard import nfl_views
 from model import ai_analyst
 from model import daily_bet_tracker
+try:  # discover puts tests/ on sys.path; dotted invocation does not
+    from test_dashboard_nfl_props_cache import (
+        FUTURE_ISO, _by_prefix as _by_key_prefix, _estimated_row as _lean, _exceptions,
+        _restore_modules,
+    )
+except ImportError:  # pragma: no cover
+    from tests.test_dashboard_nfl_props_cache import (
+        FUTURE_ISO, _by_prefix as _by_key_prefix, _estimated_row as _lean, _exceptions,
+        _restore_modules,
+    )
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_ORIGINAL_PROPS_CACHE_FN = nfl_views._get_scored_nfl_props_cached
-_ORIGINAL_AI_FNS = {
-    name: getattr(ai_analyst, name)
-    for name in ("get_public_analyst_status", "get_analyst_status",
-                 "generate_slate_briefing", "scout_matchup", "ask_betting_analyst")
-}
-_ORIGINAL_NFL_VIEW_FNS = {
-    name: getattr(nfl_views, name)
-    for name in ("load_nfl_scored_slate", "score_nfl_slate", "assemble_nfl_prop_card",
-                 "save_nfl_scored_props", "log_nfl_prop_bet",
-                 "_score_nfl_props_live_cached", "_assemble_nfl_prop_card_cached",
-                 "_get_nfl_prop_card_cached")
-}
-_ORIGINAL_PATHS = (nfl_views.NFL_SCORED_PROPS_PATH, daily_bet_tracker.TRACKER_PATH)
-FUTURE = (datetime.now(timezone.utc) + timedelta(days=9)).replace(microsecond=0)
-FUTURE_ISO = FUTURE.isoformat().replace("+00:00", "Z")
-
-
-def _lean(**overrides):
-    row = {
-        "game_id": "2026_15_NYJ_BUF",
-        "nfl_game_id": "2026_15_NYJ_BUF",
-        "season": 2026,
-        "week": 15,
-        "commence_time": FUTURE_ISO,
-        "matchup": "NYJ @ BUF",
-        "player_name": "Josh Allen",
-        "team": "BUF",
-        "opponent": "NYJ",
-        "prop_type": "Passing Yards",
-        "line": 245.5,
-        "display_line": "245.5",
-        "is_alternate": False,
-        "over_only": False,
-        "side": "over",
-        "selection": "Josh Allen Over 245.5 Passing Yards",
-        "model_prob": 0.58,
-        "p_over": 0.58,
-        "p_under": 0.40,
-        "p_push": 0.02,
-        "fair_over_odds": -130,
-        "fair_under_odds": 110,
-        "odds": -115,
-        "over_price": -115,
-        "under_price": -115,
-        "ev": 0.07,
-        "over_ev": 0.07,
-        "under_ev": -0.04,
-        "pricing_mode": "ESTIMATED_MAIN_ODDS",
-        "pricing_badge": "[EST -115]",
-        "model_status": "INFORMATIONAL-ONLY",
-        "is_informational": True,
-        "odds_estimated": True,
-        "injury_status": "Questionable",
-        "bookmaker": "ESPN",
-        "proj_mean": 252.3,
-        "proj_median": 248.0,
-    }
-    row.update(overrides)
-    return row
 
 
 def _fair(**overrides):
@@ -327,16 +279,6 @@ class TestLogHandler(unittest.TestCase):
 
 
 class TestAnalystPropContext(unittest.TestCase):
-    def setUp(self):
-        # Earlier AppTest suites stub ai_analyst functions in-process and do
-        # not restore them; re-pin the real functions captured at import.
-        for _name, _fn in _ORIGINAL_AI_FNS.items():
-            setattr(ai_analyst, _name, _fn)
-
-    def tearDown(self):
-        for _name, _fn in _ORIGINAL_AI_FNS.items():
-            setattr(ai_analyst, _name, _fn)
-
     def test_builder_labels_sorts_and_limits(self):
         rows = [
             _lean(player_name="Low", ev=0.01),
@@ -404,14 +346,6 @@ class TestAnalystPropContext(unittest.TestCase):
         self.assertNotIn("Josh Allen", run.call_args_list[2].args[0])
 
 
-def _apptest():
-    try:
-        from streamlit.testing.v1 import AppTest
-        return AppTest
-    except Exception as exc:  # pragma: no cover
-        raise unittest.SkipTest(f"AppTest unavailable: {exc}")
-
-
 def _markdown(at):
     parts = [getattr(el, "value", "") or "" for el in list(at.markdown) + list(at.warning) + list(at.info) + list(at.error) + list(at.success)]
     for frame in list(at.dataframe):
@@ -422,35 +356,11 @@ def _markdown(at):
     return "\n".join(parts)
 
 
-def _exceptions(at):
-    return [str(e.value) for e in at.exception]
-
-
-def _by_key_prefix(elements, prefix):
-    """First AppTest element whose widget key starts with ``prefix``."""
-    return next(el for el in elements if str(getattr(el, "key", "")).startswith(prefix))
-
-
 class TestPropsPage(unittest.TestCase):
     def tearDown(self):
-        # AppTest scripts run in-process and stub module attributes; restore
-        # every stubbed name/path so nothing leaks into other test files.
-        nfl_views._get_scored_nfl_props_cached = _ORIGINAL_PROPS_CACHE_FN
-        for _name, _fn in _ORIGINAL_AI_FNS.items():
-            setattr(ai_analyst, _name, _fn)
-        for _name, _fn in _ORIGINAL_NFL_VIEW_FNS.items():
-            setattr(nfl_views, _name, _fn)
-        nfl_views.NFL_SCORED_PROPS_PATH, daily_bet_tracker.TRACKER_PATH = _ORIGINAL_PATHS
-        for _fn_name in ("_assemble_nfl_prop_card_cached", "_score_nfl_props_live_cached"):
-            _clear = getattr(getattr(nfl_views, _fn_name, None), "clear", None)
-            if callable(_clear):
-                try:
-                    _clear()
-                except Exception:
-                    pass
+        _restore_modules()
 
     def test_refresh_scores_logs_with_bankroll_via_temp_paths(self):
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             slate_path = os.path.join(td, "nfl_scored_props.json")
             tracker_path = os.path.join(td, "bet_tracker.json")
@@ -542,7 +452,6 @@ nfl_views.render_nfl_player_props_page(lambda info: None, _acct)
             self.assertEqual(log_entries[0]["stake"], 15.0)
 
     def test_live_failure_falls_back_to_saved_slate(self):
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             slate_path = os.path.join(td, "nfl_scored_props.json")
             tracker_path = os.path.join(td, "bet_tracker.json")
@@ -585,7 +494,6 @@ nfl_views.render_nfl_player_props_page(lambda info: None, lambda: 200.0)
             self.assertIn("Josh Allen", text)
 
     def test_zz_ai_page_passes_prop_context_to_briefing(self):
-        AppTest = _apptest()
         with tempfile.TemporaryDirectory() as td:
             capture_path = os.path.join(td, "ai_capture.json")
             tracker_path = os.path.join(td, "bet_tracker.json")
@@ -619,24 +527,16 @@ nfl_views._get_scored_nfl_props_cached = lambda tick, use_saved=False, saved_onl
 nfl_views.assemble_nfl_prop_card = lambda slate, **kw: _CARD
 nfl_views.render_nfl_ai_analyst_page(lambda c: "- src")
 """
-            try:
-                at = AppTest.from_string(script, default_timeout=90).run()
-                self.assertEqual(_exceptions(at), [])
-                next(b for b in at.button if b.label == "Generate Slate Briefing").click().run()
-                self.assertEqual(_exceptions(at), [])
-                with open(capture_path, encoding="utf-8") as handle:
-                    captured = json.load(handle)
-                self.assertEqual(captured["sport"], "nfl")
-                self.assertIn("INFO-ONLY", captured["prop_context"])
-                self.assertIn("Josh Allen", captured["prop_context"])
-                self.assertIn("unvalidated", captured["prop_context"])
-            finally:
-                # AppTest scripts run in-process; do not leak the stubs.
-                nfl_views._get_scored_nfl_props_cached = _ORIGINAL_PROPS_CACHE_FN
-                for _name, _fn in _ORIGINAL_AI_FNS.items():
-                    setattr(ai_analyst, _name, _fn)
-                for _name, _fn in _ORIGINAL_NFL_VIEW_FNS.items():
-                    setattr(nfl_views, _name, _fn)
+            at = AppTest.from_string(script, default_timeout=90).run()
+            self.assertEqual(_exceptions(at), [])
+            next(b for b in at.button if b.label == "Generate Slate Briefing").click().run()
+            self.assertEqual(_exceptions(at), [])
+            with open(capture_path, encoding="utf-8") as handle:
+                captured = json.load(handle)
+            self.assertEqual(captured["sport"], "nfl")
+            self.assertIn("INFO-ONLY", captured["prop_context"])
+            self.assertIn("Josh Allen", captured["prop_context"])
+            self.assertIn("unvalidated", captured["prop_context"])
 
 
 if __name__ == "__main__":

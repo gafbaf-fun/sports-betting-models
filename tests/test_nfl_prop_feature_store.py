@@ -6,9 +6,7 @@ SHA-256 hashes of protected files are unchanged, and checks exact
 train/serve parity on >=15 diverse real rows.
 """
 
-import hashlib
 import os
-import shutil
 import sqlite3
 import tempfile
 import time
@@ -30,6 +28,7 @@ from model.nfl.prop_feature_store import (
     NFLPropFeatureEngine,
     build_nfl_prop_training_dataset,
 )
+from model.nfl.retrain import _sha256
 
 _EXPECTED_FEATURES = [
     "is_qb", "is_rb", "is_wr", "is_te", "is_starting_qb",
@@ -194,19 +193,18 @@ def _build_synthetic_db(path):
     ], db_path=path)
 
 
-def _sha256(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+_WEEK6_META = {
+    "season": 2022, "week": 6, "home_team": "KC", "away_team": "BUF",
+    "spread_line": -4.0, "total_line": 48.0, "roof": "outdoors",
+    "temp": 60.0, "wind": 5.0, "home_rest": 7, "away_rest": 7,
+    "game_type": "REG", "home_qb_id": "QB_KC", "away_qb_id": "QB_BUF",
+}
 
 
 class FeatureListTests(unittest.TestCase):
     def test_feature_lists_and_maps(self):
         self.assertEqual(NFL_PROP_FEATURES, _EXPECTED_FEATURES)
         self.assertEqual(len(NFL_PROP_FEATURES), len(set(NFL_PROP_FEATURES)))
-        self.assertGreaterEqual(len(NFL_PROP_FEATURES), 48)
         self.assertEqual(set(PROP_FEATURE_COLUMNS.keys()), set(NFL_PROP_TYPES))
         context = {"team_spread", "game_total", "implied_team_total", "is_dome",
                    "wind_mph", "opp_def_epa_ewma5", "opp_allowed_rush_yds_pos_ewma6",
@@ -372,13 +370,7 @@ class TeammateInjuryTests(unittest.TestCase):
         # State through week 5 prices week 6.
         self.engine = NFLPropFeatureEngine().fit_from_db(
             self.db_path, through_season=2022, through_week=6)
-        self.meta = {
-            "season": 2022, "week": 6, "home_team": "KC", "away_team": "BUF",
-            "spread_line": -4.0, "total_line": 48.0, "roof": "outdoors",
-            "temp": 60.0, "wind": 5.0, "home_rest": 7, "away_rest": 7,
-            "game_type": "REG", "div_game": 0,
-            "home_qb_id": "QB_KC", "away_qb_id": "QB_BUF",
-        }
+        self.meta = dict(_WEEK6_META, div_game=0)
 
     def _build(self, pid, position, injuries, meta=None):
         return self.engine.build_player_prop_features(
@@ -509,10 +501,7 @@ class ColdStartSlateTests(unittest.TestCase):
     def test_unknown_rookie_is_finite_position_prior(self):
         feats = self.engine.build_player_prop_features(
             "00-BRANDNEW", "KC", "BUF",
-            {"season": 2022, "week": 6, "home_team": "KC", "away_team": "BUF",
-             "spread_line": -4.0, "total_line": 48.0, "roof": "outdoors",
-             "temp": 60.0, "wind": 5.0, "home_rest": 7, "away_rest": 7,
-             "game_type": "REG", "home_qb_id": "QB_KC", "away_qb_id": "QB_BUF"},
+            dict(_WEEK6_META),
             position="WR")
         self.assertEqual(list(feats.keys()), NFL_PROP_FEATURES)
         self.assertTrue(all(isinstance(v, float) and np.isfinite(v) for v in feats.values()))
@@ -522,10 +511,7 @@ class ColdStartSlateTests(unittest.TestCase):
         self.assertEqual(feats["weeks_since_last_game"], 0.0)
 
     def test_slate_smoke_and_eligibility(self):
-        meta_g1 = {"season": 2022, "week": 6, "home_team": "KC", "away_team": "BUF",
-                   "spread_line": -4.0, "total_line": 48.0, "roof": "outdoors",
-                   "temp": 60.0, "wind": 5.0, "home_rest": 7, "away_rest": 7,
-                   "game_type": "REG", "home_qb_id": "00-NEWQB", "away_qb_id": "QB_BUF"}
+        meta_g1 = dict(_WEEK6_META, home_qb_id="00-NEWQB")
         meta_g2 = dict(meta_g1, home_qb_id="QB_KC", wind=22.0, temp=10.0)
         props = pd.DataFrame([
             {"game_id": "G1", "player_id": "00-NEWWR", "player_name": "New Wideout",
@@ -554,7 +540,6 @@ class ColdStartSlateTests(unittest.TestCase):
         for name in NFL_PROP_FEATURES:
             self.assertIn(name, out.columns)
             self.assertTrue(np.isfinite(out[name].to_numpy(dtype=float)).all(), name)
-        self.assertFalse(out[NFL_PROP_FEATURES].isna().any().any())
         # Rookie eligibility (pre-game): WR receiving, RB rushing (not
         # receiving), starting rookie QB passing, non-starter QB not passing.
         self.assertEqual(int(out.loc[0, "elig_receiving"]), 1)
@@ -598,10 +583,6 @@ class RealDBTests(unittest.TestCase):
         elapsed = time.perf_counter() - started
 
         elig_counts = {pt: int(df[col].sum()) for pt, col in PROP_ELIGIBILITY_COLUMNS.items()}
-        print(f"\nNFL prop feature store (real DB): rows={len(df)} "
-              f"features={len(NFL_PROP_FEATURES)} runtime_s={elapsed:.2f} "
-              f"seasons={int(df['season'].min())}-{int(df['season'].max())}")
-        print(f"eligible counts per prop type: {elig_counts}")
         top_by_target = {}
         for prop_type, target in PROP_TARGET_COLUMNS.items():
             elig_col = PROP_ELIGIBILITY_COLUMNS[prop_type]
@@ -617,14 +598,11 @@ class RealDBTests(unittest.TestCase):
                             corrs[feat] = c
             top = sorted(corrs.items(), key=lambda kv: -abs(kv[1]))[:3]
             top_by_target[target] = top
-            print(f"top correlations with {target} (eligible n={len(sub)}): "
-                  + ", ".join(f"{name}={val:+.3f}" for name, val in top))
 
         self.assertLess(elapsed, 30.0)
         self.assertGreaterEqual(len(df), 35000)
         self.assertEqual(len(df), len(df.dropna(subset=["game_id", "player_id"])))
         self.assertTrue(np.isfinite(df[NFL_PROP_FEATURES].to_numpy()).all())
-        self.assertFalse(df[NFL_PROP_FEATURES].isna().any().any())
         self.assertTrue(np.isfinite(df[TARGET_COLUMNS].to_numpy()).all())
         for count in elig_counts.values():
             self.assertGreater(count, 1000)
@@ -640,48 +618,44 @@ class RealDBTests(unittest.TestCase):
         # ---- diverse parity selection (>=15 rows, grouped by cutoff) ----
         selected = []
 
-        def add(mask, label):
+        def add(mask):
             sub = df[mask]
             for _idx, row in sub.iterrows():
                 key = (row["game_id"], row["player_id"])
                 if key not in {(r["game_id"], r["player_id"]) for r in selected}:
                     selected.append(row)
-                    print(f"parity pick [{label}]: {row['season']} W{row['week']} "
-                          f"{row['player_id']} {row['position']} {row['team']} vs {row['opponent']} "
-                          f"prior_games={row['prior_games']:.0f} dome={row['is_dome']:.0f} "
-                          f"wind={row['wind_mph']:.0f} playoff={row['is_playoff']:.0f}")
                     return True
             return False
 
         w1_2020 = (df["season"] == 2020) & (df["week"] == 1) & (df["prior_games"] == 0)
         for bucket in ("QB", "RB", "WR", "TE"):
-            self.assertTrue(add(w1_2020 & (df["position_bucket"] == bucket), "2020W1 rookie"))
+            self.assertTrue(add(w1_2020 & (df["position_bucket"] == bucket)))
         w1_2021 = (df["season"] == 2021) & (df["week"] == 1)
-        self.assertTrue(add(w1_2021 & (df["position_bucket"] == "QB"), "2021W1"))
-        self.assertTrue(add(w1_2021 & (df["position_bucket"] == "WR"), "2021W1"))
+        self.assertTrue(add(w1_2021 & (df["position_bucket"] == "QB")))
+        self.assertTrue(add(w1_2021 & (df["position_bucket"] == "WR")))
         w8_2024 = (df["season"] == 2024) & (df["week"] == 8)
         for bucket in ("QB", "RB", "WR"):
-            self.assertTrue(add(w8_2024 & (df["position_bucket"] == bucket), "2024W8"))
+            self.assertTrue(add(w8_2024 & (df["position_bucket"] == bucket)))
         playoff = (df["season"] == 2023) & (df["week"] == 20) & (df["is_playoff"] == 1)
         for bucket in ("QB", "WR"):
-            self.assertTrue(add(playoff & (df["position_bucket"] == bucket), "playoff"))
+            self.assertTrue(add(playoff & (df["position_bucket"] == bucket)))
         dome = (df["season"] == 2023) & (df["week"] == 12) & (df["is_dome"] == 1) & (df["position_bucket"] == "RB")
-        if not add(dome, "dome"):
+        if not add(dome):
             self.assertTrue(add((df["season"] == 2023) & (df["week"] == 12)
-                                  & (df["position_bucket"] == "RB"), "2023W12"))
+                                  & (df["position_bucket"] == "RB")))
         windy = (df["wind_mph"] >= 15) & (df["season"] == 2024) & (df["position_bucket"] == "WR")
-        self.assertTrue(add(windy, "windy"))
+        self.assertTrue(add(windy))
         # Traded player: played for more than one team, row after the move.
         traded_ids = df.groupby("player_id")["team"].nunique()
         traded_ids = traded_ids[traded_ids > 1].index
         traded = (df["player_id"].isin(traded_ids)) & (df["prior_games"] >= 8) \
             & (df["same_team_games"] < df["prior_games"]) & (df["season"] >= 2022)
         traded_sorted = df[traded].sort_values(by=["season", "week"])
-        self.assertTrue(add(df.index.isin(traded_sorted.index), "traded"))
+        self.assertTrue(add(df.index.isin(traded_sorted.index)))
         late_te = (df["season"] == 2025) & (df["week"] == 5) & (df["position_bucket"] == "TE")
-        self.assertTrue(add(late_te, "2025 TE"))
+        self.assertTrue(add(late_te))
         self.assertTrue(add((df["season"] == 2025) & (df["week"] == 10)
-                              & (df["position_bucket"] == "RB"), "2025W10"))
+                              & (df["position_bucket"] == "RB")))
 
         self.assertGreaterEqual(len(selected), 15)
         self.assertEqual({r["position_bucket"] for r in selected}, {"QB", "RB", "WR", "TE"})
@@ -691,7 +665,6 @@ class RealDBTests(unittest.TestCase):
             by_cutoff.setdefault((int(row["season"]), int(row["week"])), []).append(row)
 
         max_diff = 0.0
-        checked = 0
         for (season, week), rows in sorted(by_cutoff.items()):
             engine = NFLPropFeatureEngine().fit_from_db(
                 path, through_season=season, through_week=week)
@@ -701,9 +674,6 @@ class RealDBTests(unittest.TestCase):
                     row.to_dict(), position=row["position"])
                 for name in NFL_PROP_FEATURES:
                     max_diff = max(max_diff, abs(float(row[name]) - float(served[name])))
-                checked += 1
-        print(f"real-DB parity: rows={checked} fits={len(by_cutoff)} max_abs_diff={max_diff:.3e}")
-        self.assertGreaterEqual(checked, 15)
         self.assertLess(max_diff, 1e-12)
 
         hashes_after = {p: _sha256(p) for p in protected if os.path.exists(p)}
@@ -720,12 +690,7 @@ class AuditRegressionTests(unittest.TestCase):
         _build_synthetic_db(db_path)
         engine = NFLPropFeatureEngine().fit_from_db(
             db_path, through_season=2022, through_week=6)
-        meta = {
-            "season": 2022, "week": 6, "home_team": "KC", "away_team": "BUF",
-            "spread_line": -4.0, "total_line": 48.0, "roof": "outdoors",
-            "temp": 60.0, "wind": 5.0, "home_rest": 7, "away_rest": 7,
-            "game_type": "REG", "home_qb_id": "QB_KC", "away_qb_id": "QB_BUF",
-        }
+        meta = dict(_WEEK6_META)
 
         def build(override):
             return engine.build_player_prop_features(
@@ -819,7 +784,6 @@ class AuditRegressionTests(unittest.TestCase):
         engine._register_norm_name("samename", "p_buf")
         engine._register_norm_name("samename", "p_kc")  # deduped
         self.assertEqual(engine._player_by_norm_name["samename"], ["p_kc", "p_buf"])
-        self.assertIsInstance(engine._player_by_norm_name["samename"], list)
         engine.players = {
             "p_kc": {"last_team": "KC", "last_season": 2022, "last_week": 3,
                      "last_week_index": 2022 * 30 + 3},

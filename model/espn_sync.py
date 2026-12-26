@@ -23,24 +23,15 @@ import pandas as pd
 import requests
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from config import DATABASE_PATH
+from config import NBA_CURRENT_SEASON_YEAR
 from model.database import create_tables, get_connection, save_game_result, save_player_game_stats
 from model.utils import parse_minutes
 
 ESPN_BASE = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba"
 
 
-def _default_espn_season():
-    """ESPN labels a season by its ending year (2026-27 -> 2027)."""
-    try:
-        from config import NBA_CURRENT_SEASON_YEAR
-
-        return int(NBA_CURRENT_SEASON_YEAR) + 1
-    except Exception:
-        return 2027
-
-
-DEFAULT_ESPN_SEASON = _default_espn_season()
+# ESPN labels a season by its ending year (2026-27 -> 2027).
+DEFAULT_ESPN_SEASON = NBA_CURRENT_SEASON_YEAR + 1
 DEFAULT_MAX_WORKERS = 8
 REQUEST_TIMEOUT = 20
 REQUEST_RETRIES = 3
@@ -382,9 +373,6 @@ def sync_espn_season(espn_season=DEFAULT_ESPN_SEASON, db_path=None,
                             pd.DataFrame(rows), conn=conn
                         )
                         box_games_inserted += 1
-                        existing_box_ids.add(game["game_id"])
-                        existing_box_team_dates.add((game["game_date"], game["home_team"]))
-                        existing_box_team_dates.add((game["game_date"], game["away_team"]))
                     if verbose:
                         print(
                             f"  + box {game['game_date']} {game['away_team']} @ "

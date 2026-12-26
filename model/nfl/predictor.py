@@ -24,7 +24,7 @@ from model.nfl.config import (  # noqa: E402
     normalize_nfl_team_abbrev,
 )
 from model.nfl.espn_odds import get_qb_injury_flags  # noqa: E402
-from model.nfl.feature_store import QB_DIAGNOSTIC_KEYS, NFLFeatureEngine  # noqa: E402
+from model.nfl.feature_store import QB_DIAGNOSTIC_KEYS, NFLFeatureEngine, _finite  # noqa: E402
 from model.nfl.key_numbers import (  # noqa: E402
     DEFAULT_MARGIN_STD,
     DEFAULT_TOTAL_STD,
@@ -34,8 +34,6 @@ from model.nfl.key_numbers import (  # noqa: E402
     devig_two_way,
     key_number_hook_penalty,
     push_aware_ev,
-    spread_cover_probs,
-    total_probs,
 )
 from model.nfl.market_model import NFLSignalBTrainer, coerce_american  # noqa: E402
 from model.nfl.model_trainer import NFLSignalATrainer  # noqa: E402
@@ -46,7 +44,6 @@ MARKET_SIDES = {
     "spread": ("home", "away"),
     "total": ("over", "under"),
 }
-TOTAL_DIVERGENCE_CAP = NFL_MAX_TOTAL_DIVERGENCE  # backward-compatible alias
 ODDS_FIELDS = (
     "home_moneyline", "away_moneyline", "spread_line",
     "home_spread_odds", "away_spread_odds", "total_line", "over_odds", "under_odds",
@@ -137,14 +134,6 @@ def fractional_kelly(p_win, p_loss, american_odds, fraction=0.25, max_full_kelly
     return float(fraction) * full
 
 
-def _finite(value):
-    try:
-        out = float(value)
-    except (TypeError, ValueError):
-        return None
-    return out if math.isfinite(out) else None
-
-
 def _quote(p_win, p_loss, p_push, american_odds, mkt_prob):
     p_win = max(0.0, float(p_win))
     p_loss = max(0.0, float(p_loss))
@@ -167,13 +156,6 @@ def _quote(p_win, p_loss, p_push, american_odds, mkt_prob):
     }
 
 
-def _devig(odds_a, odds_b):
-    try:
-        return devig_two_way(odds_a, odds_b)
-    except (ValueError, ArithmeticError, ZeroDivisionError):
-        return None
-
-
 def price_signal(signal, odds_dict):
     """Win/loss/push probabilities and push-aware EV for each side of each market."""
     signal = signal or {}
@@ -187,12 +169,11 @@ def price_signal(signal, odds_dict):
         away_p = _finite(signal.get("away_win_prob"))
         if away_p is None:
             away_p = 1.0 - home_p
-        fair = _devig(home_ml, away_ml)
-        if fair is not None:
-            priced["moneyline"] = {
-                "home": _quote(home_p, away_p, max(0.0, 1.0 - home_p - away_p), home_ml, fair[0]),
-                "away": _quote(away_p, home_p, max(0.0, 1.0 - home_p - away_p), away_ml, fair[1]),
-            }
+        fair = devig_two_way(home_ml, away_ml)
+        priced["moneyline"] = {
+            "home": _quote(home_p, away_p, max(0.0, 1.0 - home_p - away_p), home_ml, fair[0]),
+            "away": _quote(away_p, home_p, max(0.0, 1.0 - home_p - away_p), away_ml, fair[1]),
+        }
 
     spread = _finite(odds.get("spread_line"))
     margin = _finite(signal.get("pred_margin"))
@@ -203,16 +184,14 @@ def price_signal(signal, odds_dict):
         away_odds = coerce_american(odds.get("away_spread_odds"), default=-110)
         # De-vig first: the key-number PMF is anchored to the market's fair
         # ex-push cover probability, then shifted by the model's edge.
-        fair = _devig(home_odds, away_odds)
-        cover = None
-        if fair is not None:
-            try:
-                cover = anchored_spread_cover_probs(
-                    margin, spread, std, market_home_cover_prob=fair[0], key_weights=weights,
-                )
-            except (ValueError, TypeError):
-                cover = None
-        if cover is not None and fair is not None:
+        fair = devig_two_way(home_odds, away_odds)
+        try:
+            cover = anchored_spread_cover_probs(
+                margin, spread, std, market_home_cover_prob=fair[0], key_weights=weights,
+            )
+        except (ValueError, TypeError):
+            cover = None
+        if cover is not None:
             priced["spread"] = {
                 "home": _quote(cover["home_cover"], cover["away_cover"], cover["push"], home_odds, fair[0]),
                 "away": _quote(cover["away_cover"], cover["home_cover"], cover["push"], away_odds, fair[1]),
@@ -225,16 +204,14 @@ def price_signal(signal, odds_dict):
         weights = signal["total_key_weights"] if "total_key_weights" in signal else None
         over_odds = coerce_american(odds.get("over_odds"), default=-110)
         under_odds = coerce_american(odds.get("under_odds"), default=-110)
-        fair = _devig(over_odds, under_odds)
-        totals = None
-        if fair is not None:
-            try:
-                totals = anchored_total_probs(
-                    pred_total, total_line, std, market_over_prob=fair[0], integer_weights=weights,
-                )
-            except (ValueError, TypeError):
-                totals = None
-        if totals is not None and fair is not None:
+        fair = devig_two_way(over_odds, under_odds)
+        try:
+            totals = anchored_total_probs(
+                pred_total, total_line, std, market_over_prob=fair[0], integer_weights=weights,
+            )
+        except (ValueError, TypeError):
+            totals = None
+        if totals is not None:
             priced["total"] = {
                 "over": _quote(totals["over"], totals["under"], totals["push"], over_odds, fair[0]),
                 "under": _quote(totals["under"], totals["over"], totals["push"], under_odds, fair[1]),
@@ -272,28 +249,6 @@ QB_WARNING_FLAGS = (
     ("qb_ir", "qb_ir"),
 )
 STARTER_BLOCK_STATUSES = ("Out", "Doubtful", "Injured Reserve")
-
-
-def _blank_market(priced=False):
-    return {
-        "consensus_passed": False,
-        "side": None,
-        "ev_a": None,
-        "ev_b": None,
-        "threshold": None,
-        "hook_penalty": 0.0,
-        "block_reasons": [],
-        "kelly_fraction": 0.0,
-        "stake_fraction": 0.0,
-        "p_win": None,
-        "p_loss": None,
-        "p_push": None,
-        "american_odds": None,
-        "priced": priced,
-        "warnings": [],
-        "has_questionable_qb": False,
-        "has_qb_injury_alert": False,
-    }
 
 
 def _qb_flag_warnings(flags):
@@ -334,10 +289,7 @@ def decide_consensus(quotes_a, quotes_b, signal_a, odds_dict, ev_thresholds=None
     Signal B shrank fully to the close (``"signal_b_no_edge"``) apart from a
     genuine side disagreement.
     """
-    thresholds = dict(getattr(config, "NFL_EV_THRESHOLDS", {}) or {})
-    thresholds.setdefault("moneyline", 0.04)
-    thresholds.setdefault("spread", 0.04)
-    thresholds.setdefault("total", 0.04)
+    thresholds = dict(config.NFL_EV_THRESHOLDS)
     if ev_thresholds:
         thresholds.update(ev_thresholds)
     flags = dict(qb_flags or {})
@@ -357,12 +309,25 @@ def decide_consensus(quotes_a, quotes_b, signal_a, odds_dict, ev_thresholds=None
     }
 
     def _blank(priced, threshold):
-        blank = _blank_market(priced=priced)
-        blank["threshold"] = threshold
-        blank["warnings"] = list(warnings)
-        blank["has_questionable_qb"] = has_questionable
-        blank["has_qb_injury_alert"] = has_alert
-        return blank
+        return {
+            "consensus_passed": False,
+            "side": None,
+            "ev_a": None,
+            "ev_b": None,
+            "threshold": threshold,
+            "hook_penalty": 0.0,
+            "block_reasons": [],
+            "kelly_fraction": 0.0,
+            "stake_fraction": 0.0,
+            "p_win": None,
+            "p_loss": None,
+            "p_push": None,
+            "american_odds": None,
+            "priced": priced,
+            "warnings": list(warnings),
+            "has_questionable_qb": has_questionable,
+            "has_qb_injury_alert": has_alert,
+        }
 
     for market in MARKETS:
         threshold = float(thresholds.get(market, 0.04))
@@ -407,32 +372,24 @@ def decide_consensus(quotes_a, quotes_b, signal_a, odds_dict, ev_thresholds=None
         reasons.extend(_divergence_reasons(market, qa[side], signal_a, odds_dict))
         if starter_unconfirmed:
             reasons.append("qb_starter_unconfirmed")
-        deduped = []
-        for reason in reasons:
-            if reason not in deduped:
-                deduped.append(reason)
-        passed = not deduped
+        passed = not reasons
         stake = 0.0
         if passed:
             stake = fractional_kelly(qb[side]["p_win"], qb[side]["p_loss"], qb[side]["odds"])
         result[market] = {
+            **_blank(True, threshold),
             "consensus_passed": passed,
             "side": side,
             "ev_a": ev_a,
             "ev_b": ev_b,
-            "threshold": threshold,
             "hook_penalty": hook,
-            "block_reasons": deduped,
+            "block_reasons": reasons,
             "kelly_fraction": stake,
             "stake_fraction": stake,
             "p_win": qb[side]["p_win"],
             "p_loss": qb[side]["p_loss"],
             "p_push": qb[side]["p_push"],
             "american_odds": qb[side]["odds"],
-            "priced": True,
-            "warnings": list(warnings),
-            "has_questionable_qb": has_questionable,
-            "has_qb_injury_alert": has_alert,
             "sides": {"signal_a": qa, "signal_b": qb},
         }
     return result
@@ -593,16 +550,3 @@ def get_nfl_predictor(db_path=None, model_dir=None):
         predictor._model_sig = model_sig
         _PREDICTORS[key] = predictor
     return _PREDICTORS[key]
-
-
-def predict_nfl_game(
-    home_team, away_team, season, week,
-    odds_dict=None, game_meta=None, weather=None, injuries_by_team=None,
-    home_qb_id=None, away_qb_id=None,
-):
-    """Predict one NFL game with the cached production models."""
-    return get_nfl_predictor().predict_game(
-        home_team, away_team, season, week,
-        odds_dict=odds_dict, game_meta=game_meta, weather=weather,
-        injuries_by_team=injuries_by_team, home_qb_id=home_qb_id, away_qb_id=away_qb_id,
-    )

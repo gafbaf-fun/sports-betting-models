@@ -22,7 +22,6 @@ from model.database import create_tables
 from model.daily_card import settle_pending_bets
 from model.nfl import prop_card as pc
 from model.nfl import weekly_card
-from model.nfl import weekly_card as wc
 from model.nfl.prop_card import build_nfl_prop_bet_record, log_nfl_prop_bet
 
 NOW = datetime(2026, 12, 11, 18, 0, tzinfo=timezone.utc)
@@ -337,14 +336,14 @@ class LedgerModeTests(unittest.TestCase):
             card = os.path.join(tmp, "card.json")
             Path(card).write_text('{"a": 1}')
             os.chmod(card, 0o644)
-            wc._atomic_write(card, {"bets": []})
+            weekly_card._atomic_write(card, {"bets": []})
             self.assertEqual(_mode(card), 0o644)
             os.chmod(card, 0o640)
-            wc._atomic_write(card, {"bets": []})
+            weekly_card._atomic_write(card, {"bets": []})
             self.assertEqual(_mode(card), 0o640)
 
             fresh = os.path.join(tmp, "fresh.json")
-            wc._atomic_write(fresh, {"bets": []})
+            weekly_card._atomic_write(fresh, {"bets": []})
             self.assertEqual(_mode(fresh), 0o644)
 
             # prop_card's ledger write goes through weekly_card._atomic_write.

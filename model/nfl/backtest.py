@@ -30,6 +30,7 @@ from model.nfl.model_trainer import (  # noqa: E402
 )
 from model.nfl.predictor import (  # noqa: E402
     MARKETS,
+    ODDS_FIELDS as ODDS_COLUMNS,
     decide_consensus,
     fractional_kelly,
     price_signal,
@@ -44,10 +45,6 @@ HOLDOUT_SOFT_MIN_BETS = 5     # 5..9 decided holdout bets: fail only if ROI < -1
 HOLDOUT_SOFT_ROI_FLOOR = -0.10
 PROFIT_P_VALUE = 0.05
 WEEKLY_KELLY_CAP = 0.50       # max total bankroll fraction staked in one week
-ODDS_COLUMNS = (
-    "home_moneyline", "away_moneyline", "spread_line",
-    "home_spread_odds", "away_spread_odds", "total_line", "over_odds", "under_odds",
-)
 
 
 def grade_bet(outcome, american_odds, stake=1.0):
@@ -164,42 +161,10 @@ def _consensus_point(pred_a, pred_b, market):
 
 
 def _market_ece(rows, quote_key, market):
-    labels, probs = [], []
-    for row in rows:
-        quotes = row[quote_key].get(market)
-        if not quotes:
-            continue
-        if market == "moneyline":
-            if not np.isfinite(row["y_win"]):
-                continue
-            labels.append(row["y_win"])
-            probs.append(quotes["home"]["model_prob"])
-        elif market == "spread":
-            if row["spread_line"] is None:
-                continue
-            outcome = spread_outcome(row["y_margin"], row["spread_line"], "home")
-            if outcome == "push":
-                continue
-            home = quotes["home"]
-            denom = home["p_win"] + home["p_loss"]
-            if denom <= 0:
-                continue
-            labels.append(1.0 if outcome == "win" else 0.0)
-            probs.append(home["p_win"] / denom)
-        else:
-            if row["total_line"] is None:
-                continue
-            outcome = total_outcome(row["y_total"], row["total_line"], "over")
-            if outcome == "push":
-                continue
-            over = quotes["over"]
-            denom = over["p_win"] + over["p_loss"]
-            if denom <= 0:
-                continue
-            labels.append(1.0 if outcome == "win" else 0.0)
-            probs.append(over["p_win"] / denom)
-    if not labels:
+    pairs = _market_prob_pairs(rows, quote_key, market)
+    if not pairs:
         return None
+    labels, probs, _ = zip(*pairs)
     return expected_calibration_error(labels, probs)
 
 
@@ -216,32 +181,20 @@ def _market_prob_pairs(rows, quote_key, market):
             label = float(row["y_win"])
             model_p = float(quotes["home"]["model_prob"])
             mkt_p = float(quotes["home"]["mkt_prob"])
-        elif market == "spread":
-            if row["spread_line"] is None:
-                continue
-            outcome = spread_outcome(row["y_margin"], row["spread_line"], "home")
-            if outcome == "push":
-                continue
-            home = quotes["home"]
-            denom = home["p_win"] + home["p_loss"]
-            if denom <= 0:
-                continue
-            label = 1.0 if outcome == "win" else 0.0
-            model_p = float(home["p_win"] / denom)
-            mkt_p = float(home["mkt_prob"])
         else:
-            if row["total_line"] is None:
+            side = "home" if market == "spread" else "over"
+            if row[f"{market}_line"] is None:
                 continue
-            outcome = total_outcome(row["y_total"], row["total_line"], "over")
+            outcome = _outcome_for(row, market, side)
             if outcome == "push":
                 continue
-            over = quotes["over"]
-            denom = over["p_win"] + over["p_loss"]
+            quote = quotes[side]
+            denom = quote["p_win"] + quote["p_loss"]
             if denom <= 0:
                 continue
             label = 1.0 if outcome == "win" else 0.0
-            model_p = float(over["p_win"] / denom)
-            mkt_p = float(over["mkt_prob"])
+            model_p = float(quote["p_win"] / denom)
+            mkt_p = float(quote["mkt_prob"])
         if np.isfinite(model_p) and np.isfinite(mkt_p):
             out.append((label, model_p, mkt_p))
     return out
@@ -448,15 +401,6 @@ def _simulate(rows, market, strategy, cutoff):
 
 
 def _score_rows(rows):
-    if not rows:
-        empty = {"n": 0, "accuracy": None, "brier": None, "log_loss": None, "ece": None}
-        point = {"n": 0, "mae": None, "rmse": None, "vegas_mae": None, "vegas_rmse": None, "mae_edge": None}
-        names = ("vegas", "signal_a", "signal_b", "consensus")
-        return {
-            **{name: dict(empty) for name in names},
-            "margin": {name: dict(point) for name in names},
-            "total": {name: dict(point) for name in names},
-        }
     y_win = np.array([row["y_win"] for row in rows], dtype=float)
     y_margin = np.array([row["y_margin"] for row in rows], dtype=float)
     y_total = np.array([row["y_total"] for row in rows], dtype=float)

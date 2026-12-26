@@ -32,7 +32,6 @@ import contextlib
 import fcntl
 import hashlib
 import json
-import math
 import os
 import shutil
 import sqlite3
@@ -46,15 +45,12 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 import config  # noqa: E402
+from model.nfl.reception_metrics import _finite  # noqa: E402
 
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
 METRIC_TOLERANCE = 0.02          # 2% relative worsening allowed on headline metrics
 STABILITY_MARGIN_MAX = 1.0       # mean |d margin| (pts) reject threshold
 STABILITY_WIN_PROB_MAX = 0.03    # mean |d win prob| reject threshold
 STABILITY_PROP_REL_MAX = 0.10    # mean |d proj_mean| / |champion mean proj| per prop type
-MAX_ARCHIVES = 8                 # kept per kind (back-compat name)
 MAX_ARCHIVES_PER_KIND = 8
 MAX_PRE_ROLLBACK_ARCHIVES = 4    # per kind, counted separately
 STAGING_MAX_AGE_DAYS = 7
@@ -78,16 +74,9 @@ PROTECTED_FILES = {
     "PROP_BACKTEST_REPORT.md",
     "prop_backtest_summary.json",
 }
-TEAM_METRIC_KEYS = (
-    "margin_rmse", "margin_mae", "total_rmse", "total_mae",
-    "win_log_loss", "win_brier",
-)
 PROP_METRIC_NAMES = ("rmse", "mae", "log_loss", "brier")
 
 
-# ---------------------------------------------------------------------------
-# Small helpers
-# ---------------------------------------------------------------------------
 def _utc_now():
     return datetime.now(timezone.utc)
 
@@ -95,16 +84,6 @@ def _utc_now():
 def _timestamp(dt=None):
     dt = dt or _utc_now()
     return dt.strftime("%Y%m%dT%H%M%S_%fZ")
-
-
-def _finite(value):
-    try:
-        if value is None:
-            return None
-        out = float(value)
-    except (TypeError, ValueError):
-        return None
-    return out if math.isfinite(out) else None
 
 
 def _sha256(path):
@@ -447,32 +426,18 @@ def predict_team_sample(predictor, games):
     """Predict ``games`` with a team predictor; returns list of point dicts."""
     if predictor is None or not games:
         return []
-    if hasattr(predictor, "predict_team_sample"):
-        raw = predictor.predict_team_sample(games)
-        out = []
-        for item in raw or []:
-            extracted = _extract_team_pred(item) if isinstance(item, dict) else None
-            out.append(extracted if extracted is not None else item)
-        return out
-    if hasattr(predictor, "predict_game"):
-        out = []
-        for game in games:
-            result = predictor.predict_game(
-                game.get("home_team"), game.get("away_team"),
-                game.get("season"), game.get("week"),
-                game_meta={
-                    k: game.get(k) for k in ("neutral_site", "indoor", "venue_name", "gameday", "gametime")
-                    if game.get(k) is not None
-                } or None,
-            )
-            out.append(_extract_team_pred(result))
-        return out
-    if hasattr(predictor, "signal_a") and hasattr(predictor.signal_a, "predict_row"):
-        out = []
-        for _game in games:
-            out.append(_extract_team_pred(predictor.signal_a.predict_row({})))
-        return out
-    raise TypeError(f"team predictor {type(predictor).__name__} has no prediction method")
+    out = []
+    for game in games:
+        result = predictor.predict_game(
+            game.get("home_team"), game.get("away_team"),
+            game.get("season"), game.get("week"),
+            game_meta={
+                k: game.get(k) for k in ("neutral_site", "indoor", "venue_name", "gameday", "gametime")
+                if game.get(k) is not None
+            } or None,
+        )
+        out.append(_extract_team_pred(result))
+    return out
 
 
 def _extract_prop_mean(item):
@@ -517,9 +482,6 @@ def predict_prop_sample(predictor, rows, db_path=None):
     raise TypeError(f"prop predictor {type(predictor).__name__} has no prediction method")
 
 
-# ---------------------------------------------------------------------------
-# Metadata / metrics extraction
-# ---------------------------------------------------------------------------
 def _team_metadata(model_dir):
     meta_a = _read_json(os.path.join(model_dir, "nfl_signal_a_metadata.json")) or {}
     meta_b = _read_json(os.path.join(model_dir, "nfl_signal_b_metadata.json")) or {}
@@ -657,9 +619,6 @@ def _mean_abs_diff(a_vals, b_vals):
     return float(sum(diffs) / len(diffs)), float(max(diffs))
 
 
-# ---------------------------------------------------------------------------
-# Guard checks
-# ---------------------------------------------------------------------------
 def _check_integrity(kind, staging_dir, db_path):
     details = {"missing": [], "errors": []}
     for rel in KIND_FILES[kind]:
@@ -700,25 +659,14 @@ def _check_integrity(kind, staging_dir, db_path):
     return True, details, predictor, preds
 
 
-def _check_data(kind, champion_dir, staging_dir, db_path, train_result=None):
+def _check_data(kind, champion_dir, staging_dir, db_path):
     details = {}
     if kind == "team":
         champ = _team_data_facts(champion_dir)
         chall = _team_data_facts(staging_dir)
-        # Train-result counts (e.g. train_production return) supplement metadata.
-        res_metrics = {}
-        if isinstance(train_result, dict):
-            res_metrics = train_result.get("signal_a") or train_result.get("metrics") or {}
-        if chall["n"] is None:
-            chall["n"] = _find_count([res_metrics if isinstance(res_metrics, dict) else {}])
     else:
         champ = _prop_data_facts(champion_dir)
         chall = _prop_data_facts(staging_dir)
-        if chall["n"] is None and isinstance(train_result, dict):
-            metrics = train_result.get("metrics") or {}
-            total = sum(int(_finite((m or {}).get("n_train")) or 0) for m in metrics.values()
-                        if _finite((m or {}).get("n_train")) is not None)
-            chall["n"] = total or None
     details["champion_n"] = champ["n"]
     details["challenger_n"] = chall["n"]
     details["champion_latest_date"] = champ["latest_date"]
@@ -749,15 +697,12 @@ def _check_quality(kind, champion_dir, staging_dir):
         champ_metrics, _a, _b = _canonical_team_metrics(champion_dir)
         chall_metrics, _a2, _b2 = _canonical_team_metrics(staging_dir)
     else:
-        champ_metrics, _m = _canonical_prop_metrics(champion_dir)
-        chall_metrics, _m2 = _canonical_prop_metrics(staging_dir)
+        champ_metrics, champ_meta = _canonical_prop_metrics(champion_dir)
+        chall_metrics, chall_meta = _canonical_prop_metrics(staging_dir)
     details = {"champion": champ_metrics, "challenger": chall_metrics, "comparisons": {}}
     reasons = []
-    compared = 0
     # Prop types present in champion metadata must exist in challenger.
     if kind == "props":
-        champ_meta = _read_json(os.path.join(champion_dir, "props", "prop_metadata.json")) or {}
-        chall_meta = _read_json(os.path.join(staging_dir, "props", "prop_metadata.json")) or {}
         champ_types = set((champ_meta.get("props") or {}).keys())
         chall_types = set((chall_meta.get("props") or {}).keys())
         for ptype in sorted(champ_types - chall_types):
@@ -775,7 +720,6 @@ def _check_quality(kind, champion_dir, staging_dir):
             reasons.append(
                 f"{key} missing or non-finite in challenger (champion {champ_val})")
             continue
-        compared += 1
         rel = (chall_val - champ_val) / abs(champ_val) if champ_val != 0 else None
         details["comparisons"][key] = {
             "champion": champ_val, "challenger": chall_val,
@@ -795,7 +739,7 @@ def _check_quality(kind, champion_dir, staging_dir):
     return (not reasons), details, reasons, champ_metrics, chall_metrics
 
 
-def _check_stability(kind, champion_dir, staging_dir, db_path, chall_predictor, chall_preds):
+def _check_stability(kind, champion_dir, staging_dir, db_path, chall_preds):
     details = {"n": 0}
     champ_exists = any(os.path.exists(os.path.join(champion_dir, rel)) for rel in KIND_FILES[kind])
     if not champ_exists:
@@ -809,8 +753,6 @@ def _check_stability(kind, champion_dir, staging_dir, db_path, chall_predictor, 
                 return True, details, []
             champ_predictor = load_team_predictor(champion_dir, db_path)
             champ_preds = predict_team_sample(champ_predictor, games)
-            if chall_preds is None:
-                chall_preds = predict_team_sample(chall_predictor, games)
             margin_mean, margin_max = _mean_abs_diff(
                 [p.get("pred_margin") for p in (champ_preds or []) if p],
                 [p.get("pred_margin") for p in (chall_preds or []) if p])
@@ -838,8 +780,6 @@ def _check_stability(kind, champion_dir, staging_dir, db_path, chall_predictor, 
             return True, details, []
         champ_predictor = load_prop_predictor(champion_dir, db_path)
         champ_preds = predict_prop_sample(champ_predictor, rows, db_path)
-        if chall_preds is None:
-            chall_preds = predict_prop_sample(chall_predictor, rows, db_path)
         mean_abs, max_abs = _mean_abs_diff(champ_preds, chall_preds)
         details.update({"n": len(rows), "proj_mean_abs": mean_abs, "proj_mean_max_abs": max_abs})
         reasons = []
@@ -893,9 +833,6 @@ def _check_stability(kind, champion_dir, staging_dir, db_path, chall_predictor, 
         return False, details, [f"stability check failed: {details['error']}"]
 
 
-# ---------------------------------------------------------------------------
-# Archive / promote / rollback
-# ---------------------------------------------------------------------------
 def _archive_id(ts, kind):
     return f"{ts}_{kind}"
 
@@ -990,7 +927,6 @@ def _stamp_metadata(staging_dir, kind, model_version):
         payload["promoted_at"] = now_iso
         payload["model_version"] = model_version
         _write_json(path, payload)
-    return now_iso
 
 
 def _promote_kind(model_dir, staging_dir, kind, reason, metrics=None):
@@ -1009,11 +945,8 @@ def _promote_kind(model_dir, staging_dir, kind, reason, metrics=None):
                 _atomic_copy(src, os.path.join(model_dir, rel))
     except BaseException:
         # Put the champion back; keep the marker only if that also fails.
-        try:
-            _restore_archive_files(os.path.join(_archive_root(model_dir), archive["archive_id"]),
-                                   kind, model_dir)
-        except Exception:
-            raise
+        _restore_archive_files(os.path.join(_archive_root(model_dir), archive["archive_id"]),
+                               kind, model_dir)
         _clear_marker(model_dir)
         raise
     _clear_marker(model_dir)
@@ -1021,9 +954,6 @@ def _promote_kind(model_dir, staging_dir, kind, reason, metrics=None):
     return archive, model_version
 
 
-# ---------------------------------------------------------------------------
-# Per-kind evaluation
-# ---------------------------------------------------------------------------
 def _evaluate_kind(kind, model_dir, staging_dir, db_path, force=False):
     result = {
         "kind": kind, "decision": "rejected", "would_promote": False,
@@ -1031,12 +961,11 @@ def _evaluate_kind(kind, model_dir, staging_dir, db_path, force=False):
         "champion_metrics": {}, "challenger_metrics": {}, "stability": {},
         "model_version": None, "archive_id": None,
     }
-    train_result = None
     train_fn = train_team_challenger if kind == "team" else train_prop_challenger
     with contextlib.redirect_stdout(sys.stderr):
         train_fn(db_path, staging_dir)  # raises on failure (handled by caller)
 
-    ok, details, chall_predictor, chall_preds = _check_integrity(kind, staging_dir, db_path)
+    ok, details, _predictor, chall_preds = _check_integrity(kind, staging_dir, db_path)
     result["checks"]["integrity"] = {"pass": ok, **details}
     if not ok:
         result["reasons"].extend(details.get("errors") or ["integrity check failed"])
@@ -1058,8 +987,7 @@ def _evaluate_kind(kind, model_dir, staging_dir, db_path, force=False):
     result["challenger_metrics"] = chall_metrics
     result["reasons"].extend(q_reasons)
 
-    ok_s, s_details, s_reasons = _check_stability(kind, model_dir, staging_dir, db_path,
-                                                  chall_predictor, chall_preds)
+    ok_s, s_details, s_reasons = _check_stability(kind, model_dir, staging_dir, db_path, chall_preds)
     result["checks"]["stability"] = {"pass": ok_s, **s_details}
     result["stability"] = s_details
     if not ok_s:
@@ -1070,13 +998,7 @@ def _evaluate_kind(kind, model_dir, staging_dir, db_path, force=False):
         else:
             result["reasons"].extend(s_reasons)
 
-    hard_fail = (
-        not result["checks"]["integrity"]["pass"]
-        or not ok_data
-        or not ok_q
-        or (not ok_s and not force)
-    )
-    result["would_promote"] = not hard_fail
+    result["would_promote"] = ok_data and ok_q and (ok_s or bool(force))
     result["decision"] = "promote" if result["would_promote"] else "rejected"
     return result
 
@@ -1103,7 +1025,6 @@ def run_retrain(db_path=None, model_dir=None, kinds=("team", "props"),
         "staging_kept": None, "errors": [], "history_preview": [],
     }
     failed = False
-    keep_staging = False
     try:
         with _RetrainLock(model_dir):
             for kind in kinds:
@@ -1157,13 +1078,10 @@ def run_retrain(db_path=None, model_dir=None, kinds=("team", "props"),
                     print(f"[dry-run] would append history: {line}", file=sys.stderr)
                 else:
                     _append_history(model_dir, history_record)
-    except RuntimeError:
-        raise
     finally:
         if failed:
-            keep_staging = True
             report["staging_kept"] = staging_dir
-        if not keep_staging:
+        else:
             shutil.rmtree(staging_dir, ignore_errors=True)
             try:
                 os.rmdir(_staging_root(model_dir))
@@ -1172,9 +1090,6 @@ def run_retrain(db_path=None, model_dir=None, kinds=("team", "props"),
     return report, (1 if failed else 0)
 
 
-# ---------------------------------------------------------------------------
-# Rollback / list
-# ---------------------------------------------------------------------------
 def _verify_archive(adir):
     manifest_path = os.path.join(adir, "manifest.json")
     if not os.path.exists(manifest_path):
@@ -1276,7 +1191,6 @@ def run_rollback(model_dir=None, archive_id=None, db_path=None):
         try:
             _load_test_kind(kind, model_dir, db_path)
         except Exception as exc:
-            # Restore pre-rollback files, clear marker, fail.
             _restore_archive_files(pre_dir, kind, model_dir)
             _clear_marker(model_dir)
             raise RuntimeError(
@@ -1294,9 +1208,6 @@ def run_rollback(model_dir=None, archive_id=None, db_path=None):
             "restored_files": restored, "model_version": match.get("model_version")}
 
 
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
 def _parse_kinds(value):
     if not value:
         return ("team", "props")
@@ -1375,12 +1286,8 @@ def main(argv=None):
                 print(f"rolled back from {result['archive_id']} (pre-rollback archive "
                       f"{result['pre_rollback_archive_id']}); restored {result['restored_files']}")
             return 0
-        if args.json:
-            with contextlib.redirect_stdout(sys.stderr):
-                report, code = run_retrain(db_path=args.db_path, model_dir=model_dir,
-                                           kinds=kinds, dry_run=args.dry_run,
-                                           force=args.force, record=args.record)
-        else:
+        output = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
+        with output:
             report, code = run_retrain(db_path=args.db_path, model_dir=model_dir,
                                        kinds=kinds, dry_run=args.dry_run,
                                        force=args.force, record=args.record)

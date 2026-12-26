@@ -55,7 +55,6 @@ from model.nfl.espn_props import (  # noqa: E402
     fetch_nfl_player_props,
 )
 
-_FETCH_NFL_PLAYER_PROPS_ORIGINAL = fetch_nfl_player_props
 from model.nfl.key_numbers import american_to_implied, devig_two_way  # noqa: E402
 from model.nfl.prop_predictor import predict_nfl_props  # noqa: E402
 from model.nfl.weekly_card import score_nfl_slate  # noqa: E402
@@ -171,10 +170,7 @@ def _devig_home(home_price, away_price):
         fair_home, _fair_away = devig_two_way(home, away)
     except (TypeError, ValueError, ArithmeticError, ZeroDivisionError, OverflowError):
         return None
-    fair = _finite(fair_home)
-    if fair is None:
-        return None
-    return float(fair)
+    return _finite(fair_home)
 
 
 def _mode_int(values):
@@ -442,16 +438,6 @@ def _save_scored_predictions(scored, records, db_path, season, week, model_dir=N
     return saved
 
 
-def _call_fetch_nfl_player_props(**kwargs):
-    """Call the props fetcher, honoring patches on either module's name."""
-    mod = sys.modules.get("model.nfl.espn_props")
-    mod_fn = getattr(mod, "fetch_nfl_player_props", None) if mod is not None else None
-    local_fn = globals().get("fetch_nfl_player_props")
-    if mod_fn is not None and mod_fn is not _FETCH_NFL_PLAYER_PROPS_ORIGINAL:
-        return mod_fn(**kwargs)
-    return (local_fn or mod_fn)(**kwargs)
-
-
 def _prop_model_version(model_dir=None):
     """Prop model version string from metadata when available, else default."""
     candidates = []
@@ -646,7 +632,7 @@ def capture_nfl_odds_snapshot(
                 espn_week, espn_season_type = _to_espn_week_and_season_type(
                     captured_season, captured_week, season_type,
                 )
-                props_result = _call_fetch_nfl_player_props(
+                props_result = fetch_nfl_player_props(
                     season=captured_season,
                     week=espn_week,
                     season_type=espn_season_type,
@@ -691,7 +677,6 @@ def capture_nfl_odds_snapshot(
                 f"NFL prop snapshot failed; odds snapshot kept: {type(exc).__name__}: {exc}",
                 file=sys.stderr,
             )
-            prop_rows_saved = 0
 
     if with_props and prop_rows_saved and _props_df_for_predictions is not None:
         try:
@@ -717,7 +702,7 @@ def capture_nfl_odds_snapshot(
                         # records) so indoor/neutral_site/venue match the card.
                         odds_records=pregame_df.to_dict(orient="records"),
                         season=captured_season, week=captured_week, season_type=season_type,
-                        db_path=db_path, now=now, injected=False,
+                        db_path=db_path, injected=False,
                     )
                     _scored_props = predict_nfl_props(
                         _main_df,
@@ -750,7 +735,6 @@ def capture_nfl_odds_snapshot(
                 f"NFL prop prediction scoring failed; odds snapshot kept: {type(exc).__name__}: {exc}",
                 file=sys.stderr,
             )
-            prop_predictions_saved = 0
 
     propline = {}
     if with_props and live_capture and os.environ.get("PROPLINE_API_KEY"):
@@ -1278,23 +1262,22 @@ def compute_clv_report(season=None, week=None, db_path=None, ledger_path=None):
             open_home, close_home, ml_source = resolved
             lean = "home" if signal_a > open_home else "away"
             clv_prob = _ml_clv(lean, open_home, close_home)
-            if clv_prob is not None:
-                row = _detail_base(game_id, pred, ml_move, lean, ml_source)
-                side_open = open_home if lean == "home" else 1.0 - open_home
-                side_close = close_home if lean == "home" else 1.0 - close_home
-                row.update({
-                    "market": "moneyline",
-                    "open_line": side_open,
-                    "close_line": side_close,
-                    "open_home_devig": open_home,
-                    "close_home_devig": close_home,
-                    "clv_points": None,
-                    "clv_prob": clv_prob,
-                    "moved": _changed(open_home, close_home),
-                    "beat_close": clv_prob > 1e-12,
-                    "signal_a_home_prob": signal_a,
-                })
-                details["moneyline"].append(row)
+            row = _detail_base(game_id, pred, ml_move, lean, ml_source)
+            side_open = open_home if lean == "home" else 1.0 - open_home
+            side_close = close_home if lean == "home" else 1.0 - close_home
+            row.update({
+                "market": "moneyline",
+                "open_line": side_open,
+                "close_line": side_close,
+                "open_home_devig": open_home,
+                "close_home_devig": close_home,
+                "clv_points": None,
+                "clv_prob": clv_prob,
+                "moved": _changed(open_home, close_home),
+                "beat_close": clv_prob > 1e-12,
+                "signal_a_home_prob": signal_a,
+            })
+            details["moneyline"].append(row)
 
     bets, ledger_error = _load_nfl_bets(ledger_path)
     logged_rows = _logged_bet_rows(bets, movement, snapshot_game_ids)
@@ -1340,8 +1323,6 @@ def _fmt_num(value, signed=False, digits=2):
         text = "0"
     if signed and not text.startswith("-") and text != "0":
         text = f"+{text}"
-    if signed and text == "0":
-        return "0"
     return text
 
 
@@ -1480,8 +1461,6 @@ def _json_default(value):
     number = _finite(value)
     if number is not None and not isinstance(value, (int, float, bool)):
         return number
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
     return str(value)
 
 

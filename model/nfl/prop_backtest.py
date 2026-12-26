@@ -38,19 +38,19 @@ if _ROOT not in sys.path:
 import config  # noqa: E402
 from model.nfl.espn_props import NFL_PROP_TYPES  # noqa: E402
 from model.nfl.key_numbers import american_to_decimal  # noqa: E402
-from model.nfl.model_trainer import dump_json, expected_calibration_error  # noqa: E402
+from model.nfl.model_trainer import _design_matrix, dump_json, expected_calibration_error  # noqa: E402
 from model.nfl.prop_feature_store import PROP_TARGET_COLUMNS  # noqa: E402
 from model.nfl.prop_predictor import (  # noqa: E402
     _apply_platt,
     _bucket_value,
+    _finite_float as _finite,
     _gamma_shape_from_bundle,
     _model_predict,
     _model_proba,
-    _power_law_gamma_shape,
-    dist_spec_from_bundle,
+    _truthy,
     distribution_probs,
 )
-from model.nfl.prop_trainer import NFLPropModelTrainer, population_mask  # noqa: E402
+from model.nfl.prop_trainer import DISTRIBUTION_BY_PROP, NFLPropModelTrainer, population_mask  # noqa: E402
 
 TEST_SEASONS = (2022, 2023, 2024, 2025, 2026)
 HOLDOUT_SEASON = 2026
@@ -77,22 +77,11 @@ EWMA_BASELINE_FEATURE = {
 }
 
 
-# ---------------------------------------------------------------------------
-# Batched dist_spec construction (same math as prop_predictor, vectorized)
-# ---------------------------------------------------------------------------
-def _design(df, columns):
-    data = np.zeros((len(df), len(columns)), dtype=float)
-    for j, col in enumerate(columns):
-        if col in df.columns:
-            data[:, j] = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
-    return np.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
-
-
 def _batch_dist_specs(bundle, sub, columns):
     """Vectorized equivalent of ``dist_spec_from_bundle`` for one population."""
     if bundle is None or len(sub) == 0:
         return [None] * len(sub)
-    X = _design(sub, columns)
+    X = _design_matrix(sub, columns)
     buckets = sub["position_bucket"].astype(object).to_numpy() if "position_bucket" in sub.columns else [None] * len(sub)
     family = str(bundle.get("distribution", "")).lower()
     specs = [None] * len(sub)
@@ -144,15 +133,10 @@ def _batch_dist_specs(bundle, sub, columns):
         for i in range(len(sub)):
             specs[i] = {"distribution": "binary_td", "p_anytime": float(p_cal[i])}
     else:
-        # Fallback: per-row construction.
-        for i in range(len(sub)):
-            specs[i] = dist_spec_from_bundle(bundle, sub.iloc[i].to_dict(), position_bucket=buckets[i])
+        raise ValueError(f"Unknown bundle distribution: {family!r}")
     return specs
 
 
-# ---------------------------------------------------------------------------
-# Metric helpers
-# ---------------------------------------------------------------------------
 def _point_metrics(actual, pred):
     actual = np.asarray(actual, dtype=float)
     pred = np.asarray(pred, dtype=float)
@@ -199,28 +183,18 @@ def _evaluate_season_prop(trainer, train_df, test_df, prop_type):
     lines = THRESHOLDS[prop_type]
     test_mask = population_mask(test_df, prop_type)
     sub = test_df.loc[test_mask].reset_index(drop=True)
-    empty = {
-        "n": 0, "y": np.array([]), "proj_mean": np.array([]), "proj_median": np.array([]),
-        "proj_std": np.array([]), "ewma": np.array([]), "specs": [],
-        "thresholds": {L: {"hit": np.array([]), "p_model": np.array([]), "p_gauss": np.array([])} for L in lines},
-        "sub_index": sub,
-    }
     if bundle is None or len(sub) == 0:
-        return empty
+        return {"n": 0}
     columns = bundle.get("feature_columns") or []
     specs = _batch_dist_specs(bundle, sub, columns)
     y = pd.to_numeric(sub[target_col], errors="coerce").to_numpy(dtype=float) \
         if target_col in sub.columns else np.full(len(sub), np.nan)
-    if prop_type == "Anytime TD":
-        y = np.where(np.isfinite(y), (y > 0).astype(float), y)
     ewma = pd.to_numeric(sub[ewma_col], errors="coerce").to_numpy(dtype=float) \
         if ewma_col in sub.columns else np.full(len(sub), np.nan)
     # Gaussian baseline scale fit strictly on train population (season < S).
     train_mask = population_mask(train_df, prop_type)
     train_y = pd.to_numeric(train_df.loc[train_mask, target_col], errors="coerce").to_numpy(dtype=float) \
         if target_col in train_df.columns else np.array([])
-    if prop_type == "Anytime TD":
-        train_y = np.where(np.isfinite(train_y), (train_y > 0).astype(float), train_y)
     train_std = float(np.nanstd(train_y, ddof=1)) if int(np.isfinite(train_y).sum()) > 1 else 1.0
     if not np.isfinite(train_std) or train_std <= 0:
         train_std = 1.0
@@ -321,9 +295,6 @@ def _summarize_block(collected_list, prop_type):
     }
 
 
-# ---------------------------------------------------------------------------
-# Real closing-line ROI from nfl_prop_snapshots (read-only)
-# ---------------------------------------------------------------------------
 def _load_snapshots(db_path):
     import sqlite3
 
@@ -343,25 +314,6 @@ def _load_snapshots(db_path):
         return pd.DataFrame()
     finally:
         conn.close()
-
-
-def _truthy(value):
-    if value is None:
-        return False
-    if isinstance(value, str):
-        return value.strip().lower() in ("true", "1", "yes", "y", "t")
-    try:
-        return bool(value)
-    except (TypeError, ValueError):
-        return False
-
-
-def _finite(value):
-    try:
-        out = float(value)
-    except (TypeError, ValueError):
-        return None
-    return out if math.isfinite(out) else None
 
 
 def _related_bet_penalty(residuals_by_game):
@@ -393,7 +345,6 @@ def _real_line_roi(snapshots_df, prop_type, actual_lookup, spec_lookup):
     # snapshot_time, so repeated snapshots of one player-game never
     # inflate bet/settled counts.
     _deduped = {}
-    _dedup_order = []
     for _rec in snapshots_df.to_dict(orient="records"):
         if str(_rec.get("prop_type")) != prop_type:
             continue
@@ -402,10 +353,7 @@ def _real_line_roi(snapshots_df, prop_type, actual_lookup, spec_lookup):
         _line_key = _finite(_rec.get("line"))
         _key = (_gid, _pid, str(_rec.get("prop_type")), _line_key, _truthy(_rec.get("is_alternate")))
         _snap_time = str(_rec.get("snapshot_time") or "")
-        if _key not in _deduped:
-            _deduped[_key] = (_snap_time, _rec)
-            _dedup_order.append(_key)
-        elif _snap_time >= _deduped[_key][0]:
+        if _key not in _deduped or _snap_time >= _deduped[_key][0]:
             _deduped[_key] = (_snap_time, _rec)
     settled_player_games = set()
     residuals_by_game = {}  # decided bets: result minus break-even probability
@@ -413,9 +361,7 @@ def _real_line_roi(snapshots_df, prop_type, actual_lookup, spec_lookup):
     profit = 0.0
     breakeven_sum = 0.0
     considered = 0
-    for rec in [_deduped[k][1] for k in _dedup_order]:
-        if str(rec.get("prop_type")) != prop_type:
-            continue
+    for _, rec in _deduped.values():
         if _truthy(rec.get("odds_estimated")):
             continue  # estimated -115 is not a real closing price
         over_price, under_price = _finite(rec.get("over_price")), _finite(rec.get("under_price"))
@@ -438,8 +384,6 @@ def _real_line_roi(snapshots_df, prop_type, actual_lookup, spec_lookup):
         actual = _finite(actual_row.get(target_col))
         if actual is None:
             continue
-        if prop_type == "Anytime TD":
-            actual = 1.0 if actual > 0 else 0.0
         spec = spec_lookup.get((season, game_id, player_id, prop_type))
         if spec is None:
             continue
@@ -510,18 +454,12 @@ def _real_line_roi(snapshots_df, prop_type, actual_lookup, spec_lookup):
     }
 
 
-# ---------------------------------------------------------------------------
-# Honest verdict
-# ---------------------------------------------------------------------------
 MAX_THRESHOLD_ECE_LIMIT = 0.045
 
 
 def _verdict(overall, real, prop_type=None):
     ece = overall.get("mean_threshold_ece")
     max_ece = overall.get("max_threshold_ece")
-    if max_ece is None and overall.get("thresholds"):
-        _eces = [r.get("model_ece") for r in overall["thresholds"] if r.get("model_ece") is not None]
-        max_ece = float(np.max(_eces)) if _eces else None
     ece_ok = ece is not None and ece <= ECE_LIMIT
     max_ece_ok = max_ece is not None and max_ece <= MAX_THRESHOLD_ECE_LIMIT
     model_mae = (overall.get("model") or {}).get("mae")
@@ -584,13 +522,7 @@ def _verdict(overall, real, prop_type=None):
     if _is_anytime and not beats_bern:
         failures.append(
             f"multi-threshold Brier/LogLoss (model {mb}/{ml}) do not both beat Bernoulli EWMA baseline ({bb}/{bl})")
-    go_live = all([
-        criteria["n_decided_bets_ge_30"], criteria["n_distinct_bet_games_ge_30"],
-        criteria["real_roi_positive"], criteria["binomial_p_lt_0.05"],
-        criteria["mean_threshold_ece_le_0.03"], criteria["max_threshold_ece_le_0.045"],
-        bool(beats_ewma), bool(beats_gauss),
-    ]) and (bool(beats_bern) if _is_anytime else True)
-    if go_live:
+    if not failures:
         verdict = "GO-LIVE"
         reason = (f"n_decided_bets={n_decided}, n_distinct_bet_games={n_distinct_bet}, "
                   f"n_real_settled={n_real}, real ROI={roi:.4f}, binomial p={p_value:.4f}, "
@@ -599,7 +531,7 @@ def _verdict(overall, real, prop_type=None):
                   + (" and Bernoulli EWMA baseline" if _is_anytime else "")
                   + " — all go-live criteria pass.")
     elif (n_decided < 30 and ece_ok and max_ece_ok and beats_ewma and beats_gauss
-          and (beats_bern if _is_anytime else True)):
+          and beats_bern):
         verdict = "CALIBRATED / INFORMATIONAL-ONLY (NO HISTORICAL PROP LINES)"
         _bern_txt = (f", multi-threshold Brier {mb:.4f} < Bernoulli EWMA {bb:.4f} and "
                      f"LogLoss {ml:.4f} < Bernoulli EWMA {bl:.4f}") if _is_anytime else ""
@@ -615,9 +547,6 @@ def _verdict(overall, real, prop_type=None):
     return verdict, reason, criteria
 
 
-# ---------------------------------------------------------------------------
-# Core walk-forward over a pre-built frame
-# ---------------------------------------------------------------------------
 def run_prop_backtest_on_frame(df, test_seasons=TEST_SEASONS, snapshots_df=None, verbose=True):
     test_seasons = [int(s) for s in test_seasons]
     df = df.copy()
@@ -633,12 +562,7 @@ def run_prop_backtest_on_frame(df, test_seasons=TEST_SEASONS, snapshots_df=None,
             if verbose:
                 print(f"[prop-backtest] skipping {season}: insufficient train/test rows", flush=True)
             for pt in NFL_PROP_TYPES:
-                collected[pt][season] = {"n": 0, "y": np.array([]), "proj_mean": np.array([]),
-                                          "proj_median": np.array([]), "proj_std": np.array([]),
-                                          "ewma": np.array([]), "specs": [],
-                                          "thresholds": {L: {"hit": np.array([]), "p_model": np.array([]),
-                                                             "p_gauss": np.array([])} for L in THRESHOLDS[pt]},
-                                          "sub_index": test_df.iloc[0:0]}
+                collected[pt][season] = {"n": 0}
             continue
         trainer = NFLPropModelTrainer(verbose=False)
         trainer.fit(train_df)
@@ -673,9 +597,7 @@ def run_prop_backtest_on_frame(df, test_seasons=TEST_SEASONS, snapshots_df=None,
         real = _real_line_roi(snapshots_df, prop_type, actual_lookup, spec_lookup)
         verdict, reason, criteria = _verdict(overall, real, prop_type=prop_type)
         props[prop_type] = {
-            "distribution": {"Passing Yards": "student_t_pos", "Rushing Yards": "hurdle_gamma",
-                             "Receiving Yards": "hurdle_gamma", "Receptions": "negbin",
-                             "Passing TDs": "negbin", "Anytime TD": "binary_td"}[prop_type],
+            "distribution": DISTRIBUTION_BY_PROP[prop_type],
             "overall": overall,
             "per_season": per_season,
             "holdout_2026": holdout,
@@ -707,8 +629,6 @@ def run_prop_backtest_on_frame(df, test_seasons=TEST_SEASONS, snapshots_df=None,
 
 
 def _fmt(value, digits=4):
-    if value is None:
-        return "—"
     try:
         out = float(value)
     except (TypeError, ValueError):

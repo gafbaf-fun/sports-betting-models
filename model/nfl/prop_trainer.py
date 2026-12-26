@@ -30,7 +30,7 @@ import joblib
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize_scalar
-from scipy.special import gammaln, logit
+from scipy.special import gammaln
 from scipy import stats as _stats
 from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 from sklearn.exceptions import ConvergenceWarning
@@ -46,8 +46,16 @@ if _ROOT not in sys.path:
 import config  # noqa: E402
 from model.nfl.espn_props import NFL_PROP_TYPES  # noqa: E402
 from model.nfl.model_trainer import (  # noqa: E402
+    _design_matrix,
+    _fit_platt,
+    _jsonify,
+    _mae,
+    _optimize_simplex_weights,
+    _positive_proba,
+    _rmse,
     dump_json,
     expected_calibration_error,
+    season_recency_weights,
     week_grouped_walk_forward_splits,
 )
 from model.nfl.prop_feature_store import (  # noqa: E402
@@ -75,17 +83,6 @@ _POSITION_BUCKETS = ("QB", "RB", "WR", "TE")
 
 def default_prop_model_dir():
     return os.path.join(config.NFL_MODEL_DIR, "props")
-
-
-# ---------------------------------------------------------------------------
-# Data helpers
-# ---------------------------------------------------------------------------
-def _design(df, columns):
-    data = np.zeros((len(df), len(columns)), dtype=float)
-    for j, col in enumerate(columns):
-        if col in df.columns:
-            data[:, j] = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
-    return np.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
 
 
 def _numeric(df, col, default=0.0):
@@ -117,21 +114,6 @@ def _splits_for(seasons, weeks):
         return []
 
 
-def _assemble(folded, n, col=0):
-    out = np.full(n, np.nan)
-    for idx, mat in folded:
-        out[idx] = np.asarray(mat, dtype=float)[:, col] if mat.ndim == 2 else mat
-    return out
-
-
-def _rmse(y, p):
-    return float(np.sqrt(np.mean((np.asarray(y, float) - np.asarray(p, float)) ** 2)))
-
-
-def _mae(y, p):
-    return float(np.mean(np.abs(np.asarray(y, float) - np.asarray(p, float))))
-
-
 def _r2(y, p):
     y = np.asarray(y, float)
     p = np.asarray(p, float)
@@ -140,46 +122,11 @@ def _r2(y, p):
     return float(1.0 - ss_res / ss_tot) if ss_tot > 0 else None
 
 
-def _optimize_weights(pred_matrix, y_true, objective="rmse"):
-    matrix = np.asarray(pred_matrix, dtype=float)
-    y_true = np.asarray(y_true, dtype=float)
-    k = matrix.shape[1]
-    equal = np.ones(k) / k
-    if k == 1 or len(y_true) < 5:
-        return equal
-
-    def obj(w):
-        pred = matrix @ w
-        if objective == "logloss":
-            pred = np.clip(pred, 1e-5, 1.0 - 1e-5)
-            if len(np.unique(y_true.astype(int))) < 2:
-                return 0.0
-            return float(_sk_log_loss(y_true.astype(int), pred, labels=[0, 1]))
-        return _rmse(y_true, pred)
-
-    from scipy.optimize import minimize
-
-    res = minimize(
-        obj, x0=equal.copy(), bounds=[(0.0, 1.0)] * k,
-        constraints={"type": "eq", "fun": lambda w: np.sum(w) - 1.0},
-        method="SLSQP", options={"maxiter": 200, "ftol": 1e-10},
-    )
-    w = np.clip(res.x, 0.0, 1.0) if res.x is not None else equal.copy()
-    if not np.isfinite(w).all() or w.sum() <= 0:
-        return equal
-    w = w / w.sum()
-    try:
-        if obj(w) > obj(equal) + 1e-8:
-            return equal
-    except ValueError:
-        return equal
-    return w
-
-
-def _nested_blend(folded, y, objective="rmse"):
+def _nested_blend(folded, y, objective="rmse", positive_only=False):
     """Blend with weights fit only on earlier folds; production weights on all OOF.
 
     ``folded`` is a list of (val_idx, matrix) sharing validation indices.
+    With positive_only, fit weights on positive targets but predict every row.
     Returns (oof_array, production_weights).
     """
     y = np.asarray(y, dtype=float)
@@ -190,9 +137,10 @@ def _nested_blend(folded, y, objective="rmse"):
     k = folded[0][1].shape[1]
 
     def _obj_weights(mat, yv):
-        if objective == "logloss":
-            return _optimize_weights(mat, yv.astype(int), objective="logloss")
-        return _optimize_weights(mat, yv, objective="rmse")
+        if positive_only:
+            positive = yv > 0
+            mat, yv = mat[positive], yv[positive]
+        return _optimize_simplex_weights(mat, yv, objective=objective)
 
     for i, (idx, mat) in enumerate(folded):
         if i == 0:
@@ -208,18 +156,6 @@ def _nested_blend(folded, y, objective="rmse"):
     return oof, production
 
 
-def _fit_platt(probs, y):
-    y = np.asarray(y, dtype=int)
-    if len(y) < 30 or len(np.unique(y)) < 2:
-        return None
-    calibrator = LogisticRegression(C=1.0, solver="lbfgs", max_iter=500)
-    calibrator.fit(logit(np.clip(np.asarray(probs, float), 1e-4, 1 - 1e-4)).reshape(-1, 1), y)
-    return calibrator
-
-
-# ---------------------------------------------------------------------------
-# Base learners (deterministic, clean StandardScaler pipelines)
-# ---------------------------------------------------------------------------
 def _ridge_pipe(alpha=10.0):
     return Pipeline([("scaler", StandardScaler()), ("m", Ridge(alpha=float(alpha)))])
 
@@ -250,15 +186,6 @@ def _hgb_clf():
         max_iter=150, max_depth=4, min_samples_leaf=30,
         l2_regularization=1.0, random_state=RANDOM_STATE, early_stopping=False,
     )
-
-
-def _proba(model, x):
-    proba = np.asarray(model.predict_proba(x), dtype=float)
-    classes = [int(c) if float(c) in (0.0, 1.0) else c for c in list(model.classes_)]
-    if 1 in classes:
-        return proba[:, classes.index(1)]
-    fill = 1.0 if classes and classes[0] == 1 else 0.0
-    return np.full(len(x), fill, dtype=float)
 
 
 # ---------------------------------------------------------------------------
@@ -340,14 +267,6 @@ def _fit_student_t_scale_df(z):
     return float(min(max(scale_mult, 0.3), 3.0)), float(min(max(df, 4.0), 60.0))
 
 
-def _gamma_power_shape(mu_values, k_bucket, beta, ref_mu):
-    mu_values = np.asarray(mu_values, dtype=float)
-    if ref_mu is None or not np.isfinite(ref_mu) or ref_mu <= 0:
-        return np.clip(np.full(mu_values.shape, float(k_bucket), dtype=float), 0.5, 15.0)
-    ratio = np.clip(mu_values, 1e-9, None) / float(ref_mu)
-    return np.clip(float(k_bucket) * ratio ** float(beta), 0.5, 15.0)
-
-
 def _fit_gamma_power_law(y_values, mu_values, ref_mu=None):
     """MLE (k_bucket, beta) with k(mu)=clip(k*(mu/ref)**beta,0.5,15).
 
@@ -425,26 +344,6 @@ def _fit_negbin_r(y_values, mu_values):
     return float(r)
 
 
-def _jsonable(value):
-    if isinstance(value, dict):
-        return {str(k): _jsonable(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_jsonable(v) for v in value]
-    if isinstance(value, np.ndarray):
-        return _jsonable(value.tolist())
-    if isinstance(value, (np.floating, float)):
-        out = float(value)
-        return out if math.isfinite(out) else None
-    if isinstance(value, (np.integer,)):
-        return int(value)
-    if isinstance(value, (np.bool_, bool)):
-        return bool(value)
-    return value
-
-
-# ---------------------------------------------------------------------------
-# Trainer
-# ---------------------------------------------------------------------------
 class NFLPropModelTrainer:
     """One distributional model per NFL prop type, OOF-calibrated."""
 
@@ -478,7 +377,7 @@ class NFLPropModelTrainer:
         mask = population_mask(df, prop_type)
         sub = df.loc[mask].reset_index(drop=True)
         columns = list(PROP_FEATURE_COLUMNS[prop_type])
-        X = _design(sub, columns)
+        X = _design_matrix(sub, columns)
         target_col = PROP_TARGET_COLUMNS[prop_type]
         y = _numeric(sub, target_col, np.nan)
         seasons = _numeric(sub, "season", np.nan)
@@ -519,11 +418,7 @@ class NFLPropModelTrainer:
         seasons_arr = np.asarray(seasons, dtype=float)
         finite_seasons = seasons_arr[np.isfinite(seasons_arr)]
         max_train_season = float(np.max(finite_seasons)) if len(finite_seasons) else 0.0
-        recency_w = np.where(
-            np.isfinite(seasons_arr),
-            0.80 ** np.maximum(max_train_season - seasons_arr, 0.0),
-            1.0,
-        )
+        recency_w = season_recency_weights(seasons_arr, decay=0.80)
 
         def _fit_ridge(model, x_fit, y_fit, w_fit):
             try:
@@ -607,7 +502,7 @@ class NFLPropModelTrainer:
             if len(np.unique(y_bin[tr])) > 1:
                 lr.fit(X[tr], y_bin[tr])
                 hgb_c.fit(X[tr], y_bin[tr])
-                p_mat = np.column_stack([_proba(lr, X[te]), _proba(hgb_c, X[te])])
+                p_mat = np.column_stack([_positive_proba(lr, X[te]), _positive_proba(hgb_c, X[te])])
             else:
                 p_mat = np.column_stack([
                     np.full(len(te), float(np.mean(y_bin[tr]))),
@@ -631,16 +526,16 @@ class NFLPropModelTrainer:
         calibrator = None
         p_oof = np.full(n, np.nan)
         valid_p = np.isfinite(p_raw_oof)
-        if int(valid_p.sum()) >= 30 and len(folded_p) >= 1:
+        if valid_p.any():
             calibrator = _fit_platt(p_raw_oof[valid_p], y_bin[valid_p])
             p_oof[valid_p] = _apply_calibrator(calibrator, p_raw_oof[valid_p])
-        elif valid_p.any():
-            p_oof[valid_p] = p_raw_oof[valid_p]
         if p_weights is None:
             p_weights = np.array([0.5, 0.5])
         p_oof = np.where(np.isfinite(p_oof), np.clip(p_oof, 0.02, 0.995), np.nan)
         # Duan smearing from OOF positive rows.
-        log_oof = _assemble(folded_mu, n, col=0) if folded_mu else np.full(n, np.nan)
+        log_oof = np.full(n, np.nan)
+        for idx, mat in folded_mu:
+            log_oof[idx] = mat[:, 0]
         smearing = 1.0
         pos_oof = np.isfinite(log_oof) & (y > 0)
         if int(pos_oof.sum()) >= 20:
@@ -656,7 +551,7 @@ class NFLPropModelTrainer:
         mu_pos_oof = np.full(n, np.nan)
         mu_weights = np.array([0.5, 0.5])
         if folded_bt:
-            mu_oof_all, mu_weights_prod = _nested_blend_positive(folded_bt, y, n)
+            mu_oof_all, mu_weights_prod = _nested_blend(folded_bt, y, positive_only=True)
             mu_pos_oof = mu_oof_all
             if mu_weights_prod is not None:
                 mu_weights = mu_weights_prod
@@ -682,11 +577,8 @@ class NFLPropModelTrainer:
             gamma_ref_mu = float(np.nanmedian(mu_pos_oof_adj)) if np.isfinite(mu_pos_oof_adj).any() else 1.0
             if not np.isfinite(gamma_ref_mu) or gamma_ref_mu <= 0:
                 gamma_ref_mu = 1.0
-        if int(pos_valid.sum()) >= 30:
-            global_shape, global_beta, _ = _fit_gamma_power_law(
-                y[pos_valid], mu_pos_oof_adj[pos_valid], ref_mu=gamma_ref_mu)
-        else:
-            global_shape, global_beta = None, 0.0
+        global_shape, global_beta, _ = _fit_gamma_power_law(
+            y[pos_valid], mu_pos_oof_adj[pos_valid], ref_mu=gamma_ref_mu)
         if global_shape is None:
             global_shape = 2.0
             global_beta = 0.0
@@ -695,14 +587,10 @@ class NFLPropModelTrainer:
         if buckets is not None:
             for bucket in _POSITION_BUCKETS:
                 sel = pos_valid & (buckets == bucket)
-                if int(sel.sum()) >= 30:
-                    k_b, beta_b, _ = _fit_gamma_power_law(
-                        y[sel], mu_pos_oof_adj[sel], ref_mu=gamma_ref_mu)
-                    gamma_shapes[bucket] = float(k_b) if k_b is not None else float(global_shape)
-                    gamma_beta_by_bucket[bucket] = float(beta_b) if k_b is not None else float(global_beta)
-                else:
-                    gamma_shapes[bucket] = float(global_shape)
-                    gamma_beta_by_bucket[bucket] = float(global_beta)
+                k_b, beta_b, _ = _fit_gamma_power_law(
+                    y[sel], mu_pos_oof_adj[sel], ref_mu=gamma_ref_mu)
+                gamma_shapes[bucket] = float(k_b) if k_b is not None else float(global_shape)
+                gamma_beta_by_bucket[bucket] = float(beta_b) if k_b is not None else float(global_beta)
         # Production fits.
         lr_full, hgb_c_full = _lr_pipe(), _hgb_clf()
         lr_full.fit(X, y_bin)
@@ -810,7 +698,7 @@ class NFLPropModelTrainer:
             if len(np.unique(y_bin[tr])) > 1:
                 lr.fit(X[tr], y_bin[tr])
                 hgb_c.fit(X[tr], y_bin[tr])
-                cols = [_proba(lr, X[te]), _proba(hgb_c, X[te]), p_pois]
+                cols = [_positive_proba(lr, X[te]), _positive_proba(hgb_c, X[te]), p_pois]
             else:
                 base = float(np.mean(y_bin[tr]))
                 cols = [np.full(len(te), base), np.full(len(te), base), p_pois]
@@ -821,11 +709,9 @@ class NFLPropModelTrainer:
         calibrator = None
         p_oof = np.full(len(y_bin), np.nan)
         valid = np.isfinite(p_raw_oof)
-        if int(valid.sum()) >= 30 and folded:
+        if valid.any():
             calibrator = _fit_platt(p_raw_oof[valid], y_bin[valid])
             p_oof[valid] = _apply_calibrator(calibrator, p_raw_oof[valid])
-        elif valid.any():
-            p_oof[valid] = p_raw_oof[valid]
         p_oof = np.where(np.isfinite(p_oof), np.clip(p_oof, 0.005, 0.95), np.nan)
         lr_full, hgb_full, pois_full = _lr_pipe(), _hgb_clf(), _poisson_pipe()
         lr_full.fit(X, y_bin)
@@ -856,7 +742,7 @@ class NFLPropModelTrainer:
             bundle = self.bundles.get(prop_type)
             block = {"distribution": DISTRIBUTION_BY_PROP[prop_type],
                      "features": list(PROP_FEATURE_COLUMNS[prop_type]),
-                     "metrics": _jsonable(self.metrics.get(prop_type, {}))}
+                     "metrics": _jsonify(self.metrics.get(prop_type, {}))}
             if isinstance(bundle, dict):
                 params = {}
                 for key in ("weights", "p_pos_weights", "mu_pos_weights", "scale_params",
@@ -864,7 +750,7 @@ class NFLPropModelTrainer:
                             "gamma_shape_beta", "gamma_shape_beta_by_bucket", "gamma_shape_ref_mu",
                             "r_by_bucket", "r_global"):
                     if key in bundle:
-                        params[key] = _jsonable(bundle[key].tolist() if isinstance(bundle[key], np.ndarray) else bundle[key])
+                        params[key] = _jsonify(bundle[key].tolist() if isinstance(bundle[key], np.ndarray) else bundle[key])
                 block["distribution_params"] = params
             props[prop_type] = block
         return {
@@ -885,42 +771,6 @@ class NFLPropModelTrainer:
 
     def save(self, model_dir=None):
         return save_prop_models(self, model_dir=model_dir or self.model_dir)
-
-
-def _nested_blend_positive(folded_bt, y, n):
-    """Nested blend where weights minimize RMSE on positive rows of earlier folds."""
-    oof = np.full(n, np.nan)
-    if not folded_bt:
-        return oof, None
-    k = folded_bt[0][1].shape[1]
-    for i, (idx, mat) in enumerate(folded_bt):
-        if i == 0:
-            weights = np.ones(k) / k
-        else:
-            prior_rows = []
-            prior_mats = []
-            for j in range(i):
-                idx_j, mat_j = folded_bt[j]
-                sel = y[idx_j] > 0
-                if sel.any():
-                    prior_rows.append(y[idx_j][sel])
-                    prior_mats.append(mat_j[sel])
-            if prior_mats:
-                weights = _optimize_weights(np.vstack(prior_mats), np.concatenate(prior_rows), objective="rmse")
-            else:
-                weights = np.ones(k) / k
-        oof[idx] = mat @ weights
-    rows, mats = [], []
-    for idx, mat in folded_bt:
-        sel = y[idx] > 0
-        if sel.any():
-            rows.append(y[idx][sel])
-            mats.append(mat[sel])
-    if mats:
-        production = _optimize_weights(np.vstack(mats), np.concatenate(rows), objective="rmse")
-    else:
-        production = np.ones(k) / k
-    return oof, production
 
 
 def save_prop_models(trainer, model_dir=None):

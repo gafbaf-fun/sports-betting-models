@@ -35,7 +35,6 @@ DEFAULT_NFL_PREFS: Dict[str, Any] = {
     "min_ev_pct": 4,
     "sizing_method": "growth",
     "diversify": True,
-    "dk_mode": True,
     "whole_dollars": True,
     "slate_scope": "week",
     "skip_questionable_qb": True,
@@ -81,134 +80,75 @@ def _coerce_float(value: Any, default: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, n))
 
 
-def normalize_prefs(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """Return a prefs dict with defaults applied, validated/clamped."""
-    raw = raw if isinstance(raw, dict) else {}
-    prefs: Dict[str, Any] = dict(DEFAULT_PREFS)
-
-    prefs["parlay_enabled"] = _coerce_bool(raw.get("parlay_enabled"), False)
-    for key in ("max_props", "max_teams"):
-        prefs[key] = _coerce_int(raw.get(key), DEFAULT_PREFS[key], 0, 8)
-    prefs["bankroll"] = _coerce_int(raw.get("bankroll"), DEFAULT_PREFS["bankroll"], 20, 200)
-    prefs["n_picks"] = _coerce_int(raw.get("n_picks"), DEFAULT_PREFS["n_picks"], 2, 8)
+def _normalize_shared(raw: Dict[str, Any], defaults: Dict[str, Any], max_bankroll: int) -> Dict[str, Any]:
+    """Defaults plus the validated keys that both sports share."""
+    prefs: Dict[str, Any] = dict(defaults)
+    prefs["bankroll"] = _coerce_int(raw.get("bankroll"), defaults["bankroll"], 20, max_bankroll)
+    prefs["n_picks"] = _coerce_int(raw.get("n_picks"), defaults["n_picks"], 2, 8)
     prefs["parlay_stake"] = _coerce_float(
-        raw.get("parlay_stake"), float(DEFAULT_PREFS["parlay_stake"]), 0.0, 10_000.0
+        raw.get("parlay_stake"), float(defaults["parlay_stake"]), 0.0, 10_000.0
     )
     # DraftKings Predictions takes whole dollars for the parlay kicker; in cents mode
     # the UI allows cents, so keep them (rounded to the cent).
-    if _coerce_bool(raw.get("whole_dollars"), DEFAULT_PREFS["whole_dollars"]):
+    if _coerce_bool(raw.get("whole_dollars"), defaults["whole_dollars"]):
         prefs["parlay_stake"] = _round_half_up(float(prefs["parlay_stake"]))
     else:
         prefs["parlay_stake"] = round(float(prefs["parlay_stake"]), 2)
-    prefs["parlay_stake"] = max(0.0, min(10_000.0, float(prefs["parlay_stake"])))
-    # Also clamp parlay_stake to be < bankroll conceptually? We'll enforce in UI,
-    # but here just keep numeric sanity: parlay_stake must be < bankroll is a UI rule.
     if prefs["parlay_stake"] >= float(prefs["bankroll"]):
         prefs["parlay_stake"] = max(0.0, float(prefs["bankroll"]) - 1.0)
 
-    prefs["min_ev_pct"] = _coerce_int(raw.get("min_ev_pct"), DEFAULT_PREFS["min_ev_pct"], 0, 100)
+    prefs["min_ev_pct"] = _coerce_int(raw.get("min_ev_pct"), defaults["min_ev_pct"], 0, 100)
     sizing = raw.get("sizing_method")
     if sizing in ("growth", "equal"):
         prefs["sizing_method"] = sizing
-    else:
-        prefs["sizing_method"] = DEFAULT_PREFS["sizing_method"]
 
-    prefs["diversify"] = _coerce_bool(raw.get("diversify"), DEFAULT_PREFS["diversify"])
-    prefs["dk_mode"] = _coerce_bool(raw.get("dk_mode"), DEFAULT_PREFS["dk_mode"])
-    prefs["whole_dollars"] = _coerce_bool(
-        raw.get("whole_dollars"), DEFAULT_PREFS["whole_dollars"]
-    )
+    for key in ("diversify", "whole_dollars"):
+        prefs[key] = _coerce_bool(raw.get(key), defaults[key])
+    return prefs
+
+
+def normalize_prefs(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Return a prefs dict with defaults applied, validated/clamped."""
+    raw = raw if isinstance(raw, dict) else {}
+    prefs = _normalize_shared(raw, DEFAULT_PREFS, 200)
+    for key in ("parlay_enabled", "dk_mode"):
+        prefs[key] = _coerce_bool(raw.get(key), DEFAULT_PREFS[key])
+    for key in ("max_props", "max_teams"):
+        prefs[key] = _coerce_int(raw.get(key), DEFAULT_PREFS[key], 0, 8)
     return prefs
 
 
 def normalize_nfl_prefs(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Return an NFL prefs dict with defaults applied, validated/clamped."""
     raw = raw if isinstance(raw, dict) else {}
-    prefs: Dict[str, Any] = dict(DEFAULT_NFL_PREFS)
-
-    prefs["bankroll"] = _coerce_int(raw.get("bankroll"), DEFAULT_NFL_PREFS["bankroll"], 20, 500)
-    prefs["n_picks"] = _coerce_int(raw.get("n_picks"), DEFAULT_NFL_PREFS["n_picks"], 2, 8)
-    prefs["parlay_stake"] = _coerce_float(
-        raw.get("parlay_stake"), float(DEFAULT_NFL_PREFS["parlay_stake"]), 0.0, 10_000.0
-    )
-    if _coerce_bool(raw.get("whole_dollars"), DEFAULT_NFL_PREFS["whole_dollars"]):
-        prefs["parlay_stake"] = _round_half_up(float(prefs["parlay_stake"]))
-    else:
-        prefs["parlay_stake"] = round(float(prefs["parlay_stake"]), 2)
-    prefs["parlay_stake"] = max(0.0, min(10_000.0, float(prefs["parlay_stake"])))
-    if prefs["parlay_stake"] >= float(prefs["bankroll"]):
-        prefs["parlay_stake"] = max(0.0, float(prefs["bankroll"]) - 1.0)
-
-    prefs["min_ev_pct"] = _coerce_int(raw.get("min_ev_pct"), DEFAULT_NFL_PREFS["min_ev_pct"], 0, 100)
-    sizing = raw.get("sizing_method")
-    if sizing in ("growth", "equal"):
-        prefs["sizing_method"] = sizing
-    else:
-        prefs["sizing_method"] = DEFAULT_NFL_PREFS["sizing_method"]
-
-    prefs["diversify"] = _coerce_bool(raw.get("diversify"), DEFAULT_NFL_PREFS["diversify"])
-    prefs["dk_mode"] = _coerce_bool(raw.get("dk_mode"), DEFAULT_NFL_PREFS["dk_mode"])
-    prefs["whole_dollars"] = _coerce_bool(
-        raw.get("whole_dollars"), DEFAULT_NFL_PREFS["whole_dollars"]
-    )
-
+    prefs = _normalize_shared(raw, DEFAULT_NFL_PREFS, 500)
     slate_scope = raw.get("slate_scope")
     if slate_scope in ("week", "today"):
         prefs["slate_scope"] = slate_scope
-    else:
-        prefs["slate_scope"] = DEFAULT_NFL_PREFS["slate_scope"]
-
     prefs["skip_questionable_qb"] = _coerce_bool(
         raw.get("skip_questionable_qb"), DEFAULT_NFL_PREFS["skip_questionable_qb"]
     )
     return prefs
 
 
-def load_prefs(path: Optional[str] = None) -> Dict[str, Any]:
-    """Load prefs from JSON file, returning defaults if missing/corrupt."""
-    p = path or PREFS_PATH
-    if not os.path.exists(p):
-        return normalize_prefs({})
+def _read_prefs(path: str) -> Dict[str, Any]:
+    """The saved prefs file as a dict, or {} when missing/corrupt."""
     try:
-        with open(p, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
     except Exception:
-        return normalize_prefs({})
-    return normalize_prefs(data if isinstance(data, dict) else {})
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def load_prefs(path: Optional[str] = None) -> Dict[str, Any]:
+    """Load prefs from JSON file, returning defaults if missing/corrupt."""
+    return normalize_prefs(_read_prefs(path or PREFS_PATH))
 
 
 def save_prefs(prefs: Dict[str, Any], path: Optional[str] = None) -> str:
     """Atomically write prefs JSON. Ignores unknown keys. Returns the path."""
-    p = path or PREFS_PATH
-    os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
-    normalized = normalize_prefs(prefs)
-    # Keep only known keys
-    out = {k: normalized[k] for k in DEFAULT_PREFS.keys()}
-
-    # Preserve existing "nfl" sub-dict if present on disk (multi-sport support)
-    if os.path.exists(p):
-        try:
-            with open(p, "r", encoding="utf-8") as f:
-                existing = json.load(f)
-            if isinstance(existing, dict) and isinstance(existing.get("nfl"), dict):
-                out["nfl"] = normalize_nfl_prefs(existing["nfl"])
-        except Exception:
-            pass
-
-    dirn = os.path.dirname(p) or "."
-    fd, tmp = tempfile.mkstemp(prefix=".prefs_", suffix=".json", dir=dirn)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(out, f, indent=2)
-            f.write("\n")
-        os.replace(tmp, p)
-    finally:
-        try:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-        except Exception:
-            pass
-    return p
+    return save_sport_prefs("nba", prefs, path)
 
 
 def load_sport_prefs(sport: str = "nba", path: Optional[str] = None) -> Dict[str, Any]:
@@ -216,16 +156,7 @@ def load_sport_prefs(sport: str = "nba", path: Optional[str] = None) -> Dict[str
     p = path or PREFS_PATH
     sport = (sport or "nba").strip().lower()
     if sport == "nfl":
-        if not os.path.exists(p):
-            return normalize_nfl_prefs({})
-        try:
-            with open(p, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception:
-            return normalize_nfl_prefs({})
-        if not isinstance(data, dict):
-            return normalize_nfl_prefs({})
-        return normalize_nfl_prefs(data.get("nfl") if isinstance(data.get("nfl"), dict) else {})
+        return normalize_nfl_prefs(_read_prefs(p).get("nfl"))
     # Default: NBA
     return load_prefs(p)
 
@@ -239,25 +170,15 @@ def save_sport_prefs(sport: str, prefs: Dict[str, Any], path: Optional[str] = No
     os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
 
     # Load existing full file to preserve the other sport's data
-    existing: Dict[str, Any] = {}
-    if os.path.exists(p):
-        try:
-            with open(p, "r", encoding="utf-8") as f:
-                existing = json.load(f)
-            if not isinstance(existing, dict):
-                existing = {}
-        except Exception:
-            existing = {}
+    existing = _read_prefs(p)
 
     if sport == "nfl":
         # Preserve NBA top-level keys, update nfl sub-dict
-        nba_out = {k: normalize_prefs(existing)[k] for k in DEFAULT_PREFS.keys()}
-        out = dict(nba_out)
+        out = normalize_prefs(existing)
         out["nfl"] = normalize_nfl_prefs(prefs)
     else:
         # Save NBA top-level keys, preserve existing nfl sub-dict
-        normalized = normalize_prefs(prefs)
-        out = {k: normalized[k] for k in DEFAULT_PREFS.keys()}
+        out = normalize_prefs(prefs)
         if isinstance(existing.get("nfl"), dict):
             out["nfl"] = normalize_nfl_prefs(existing["nfl"])
 

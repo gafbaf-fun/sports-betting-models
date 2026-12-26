@@ -23,7 +23,9 @@ from model.nfl.clv_tracker import (
     main,
     render_clv_report_markdown,
 )
-from model.nfl.database import load_odds_snapshots, load_predictions, save_prediction, upsert_games
+from model.nfl.database import (
+    load_odds_snapshots, load_predictions, save_odds_snapshots, save_prediction, upsert_games,
+)
 from model.nfl.key_numbers import devig_two_way
 
 
@@ -205,30 +207,12 @@ class TestLineMovement(unittest.TestCase):
             moneylines = [(-150, 130), (-160, 140), (-170, 150)]
             rows = []
             for stamp, spread, total, money in zip(times, spreads, totals, moneylines):
-                rows.append({
-                    "game_id": GAME, "season": 2026, "week": 14, "snapshot_time": stamp,
-                    "home_team": "BUF", "away_team": "NYJ", "bookmaker": "DraftKings",
-                    "market_type": "spreads", "home_price": spread[1], "away_price": spread[2],
-                    "spread_point": spread[0],
-                })
-                rows.append({
-                    "game_id": GAME, "season": 2026, "week": 14, "snapshot_time": stamp,
-                    "home_team": "BUF", "away_team": "NYJ", "bookmaker": "DraftKings",
-                    "market_type": "totals", "home_price": total[1], "away_price": total[2],
-                    "total_point": total[0],
-                })
-                rows.append({
-                    "game_id": GAME, "season": 2026, "week": 14, "snapshot_time": stamp,
-                    "home_team": "BUF", "away_team": "NYJ", "bookmaker": "DraftKings",
-                    "market_type": "h2h", "home_price": money[0], "away_price": money[1],
-                })
-            rows.append({
-                "game_id": GAME, "season": 2026, "week": 14, "snapshot_time": times[0],
-                "home_team": "BUF", "away_team": "NYJ", "bookmaker": "FanDuel",
-                "market_type": "spreads", "home_price": -110, "away_price": -110,
-                "spread_point": -2.5,
-            })
-            from model.nfl.database import save_odds_snapshots
+                rows.append(_snap(GAME, "spreads", stamp, home_price=spread[1], away_price=spread[2],
+                                  spread_point=spread[0]))
+                rows.append(_snap(GAME, "totals", stamp, home_price=total[1], away_price=total[2],
+                                  total_point=total[0]))
+                rows.append(_snap(GAME, "h2h", stamp, home_price=money[0], away_price=money[1]))
+            rows.append(_snap(GAME, "spreads", times[0], bookmaker="FanDuel", spread_point=-2.5))
             save_odds_snapshots(rows, db_path=db)
 
             movement = compute_line_movement(season=2026, week=14, db_path=db)
@@ -361,7 +345,6 @@ class TestClvReport(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db = os.path.join(tmp, "nfl.db")
             ledger = os.path.join(tmp, "ledger.json")
-            from model.nfl.database import save_odds_snapshots
             snaps = []
             for game_id, market, open_extra, close_extra, _pred, _expected in cases:
                 snaps.append(_snap(game_id, market, open_t, **open_extra))
@@ -420,38 +403,16 @@ class TestClvReport(unittest.TestCase):
                 for row in market_rows:
                     by_id[row["game_id"]] = row
 
-            self.assertEqual(by_id["HOME_POS"]["lean"], "home")
-            self.assertAlmostEqual(by_id["HOME_POS"]["clv_points"], 1.5)
-            self.assertTrue(by_id["HOME_POS"]["beat_close"])
-            self.assertAlmostEqual(by_id["HOME_NEG"]["clv_points"], -1.5)
-            self.assertFalse(by_id["HOME_NEG"]["beat_close"])
-            self.assertEqual(by_id["AWAY_POS"]["lean"], "away")
-            self.assertAlmostEqual(by_id["AWAY_POS"]["clv_points"], 1.5)
-            self.assertEqual(by_id["AWAY_NEG"]["lean"], "away")
-            self.assertAlmostEqual(by_id["AWAY_NEG"]["clv_points"], -1.5)
-            self.assertEqual(by_id["OVER_POS"]["lean"], "over")
-            self.assertAlmostEqual(by_id["OVER_POS"]["clv_points"], 2.5)
-            self.assertEqual(by_id["OVER_NEG"]["lean"], "over")
-            self.assertAlmostEqual(by_id["OVER_NEG"]["clv_points"], -2.5)
-            self.assertEqual(by_id["UNDER_POS"]["lean"], "under")
-            self.assertAlmostEqual(by_id["UNDER_POS"]["clv_points"], 2.5)
-            self.assertEqual(by_id["UNDER_NEG"]["lean"], "under")
-            self.assertAlmostEqual(by_id["UNDER_NEG"]["clv_points"], -2.5)
-
-            for game_id, positive in (
-                ("ML_HOME_POS", True),
-                ("ML_HOME_NEG", False),
-                ("ML_AWAY_POS", True),
-                ("ML_AWAY_NEG", False),
-            ):
-                self.assertEqual(by_id[game_id]["lean"], "home" if "HOME" in game_id else "away")
-                self.assertGreater(by_id[game_id]["clv_prob"], 0 if positive else -1)
-                if positive:
-                    self.assertGreater(by_id[game_id]["clv_prob"], 0)
-                    self.assertTrue(by_id[game_id]["beat_close"])
+            for game_id, market, _open, _close, _pred, expected in cases:
+                row, positive = by_id[game_id], game_id.endswith("_POS")
+                self.assertEqual(row["lean"], expected["lean"], game_id)
+                self.assertIs(bool(row["beat_close"]), positive, game_id)
+                if market != "h2h":
+                    self.assertAlmostEqual(row["clv_points"], expected["clv_points"], msg=game_id)
+                elif positive:
+                    self.assertGreater(row["clv_prob"], 0, game_id)
                 else:
-                    self.assertLess(by_id[game_id]["clv_prob"], 0)
-                    self.assertFalse(by_id[game_id]["beat_close"])
+                    self.assertLess(row["clv_prob"], 0, game_id)
 
             spread = report["markets"]["spread"]
             self.assertEqual(spread["games"], 4)
@@ -494,7 +455,6 @@ class TestClvReport(unittest.TestCase):
     def test_final_game_closing_line_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = os.path.join(tmp, "nfl.db")
-            from model.nfl.database import save_odds_snapshots
             save_odds_snapshots([
                 _snap("FINAL_GAME", "spreads", "2026-12-08T14:00:00+00:00", spread_point=-3.0),
                 _snap("FINAL_GAME", "totals", "2026-12-08T14:00:00+00:00", total_point=44.0),
@@ -660,7 +620,6 @@ class TestPropModelVersion(unittest.TestCase):
 
 class TestLoggedMoneylineClv(unittest.TestCase):
     def test_logged_moneyline_uses_taken_odds_not_open_snapshot(self):
-        from model.nfl.database import save_odds_snapshots
         from model.nfl.key_numbers import american_to_implied
 
         open_t = "2026-12-08T14:00:00+00:00"

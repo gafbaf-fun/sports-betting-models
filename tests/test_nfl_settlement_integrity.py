@@ -79,10 +79,9 @@ class _FailingConn:
 
     def __init__(self, real):
         self._real = real
-        self.fail = True
 
     def execute(self, sql, params=()):
-        if self.fail and str(sql).lstrip().upper().startswith("UPDATE"):
+        if str(sql).lstrip().upper().startswith("UPDATE"):
             raise sqlite3.OperationalError("database is locked")
         return self._real.execute(sql, params)
 

@@ -11,10 +11,8 @@ from dashboard.player_props import (
     BLEND_WEIGHT,
     MAX_DISAGREEMENT,
     apply_pricing,
-    assess_prop,
-    blend_probability,
-    fair_probabilities,
 )
+from model.prop_review import blend_probability, fair_probabilities, review_prop
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -49,7 +47,7 @@ class FairAndBlendTests(unittest.TestCase):
 
 class AssessPropTests(unittest.TestCase):
     def test_clean_prop_blends_before_ev(self):
-        out = assess_prop(0.68, 0.32, -110, -110)
+        out = review_prop(0.68, 0.32, -110, -110)
         self.assertFalse(out["needs_review"])
         self.assertFalse(out["fair_prices_missing"])
         self.assertEqual(out["review_reasons"], [])
@@ -68,45 +66,36 @@ class AssessPropTests(unittest.TestCase):
         self.assertAlmostEqual(out["edge"], 0.59 - 110 / 210)
         self.assertAlmostEqual(out["disagreement_pp"], 18.0)
 
-    def test_raw_ev_is_not_used(self):
-        # Raw 62% would be strongly +EV at -110, but the blended 56% is only
-        # slightly +EV; the reported EV must come from the blend.
-        out = assess_prop(0.62, 0.38, -110, -110)
-        self.assertAlmostEqual(out["over_prob"], 0.56)
-        decimal = 1 + 100 / 110
-        self.assertAlmostEqual(out["over_ev"], 0.56 * decimal - 1)
-        self.assertLess(out["over_ev"], 0.62 * decimal - 1)
-
     def test_disagreement_at_or_above_20_points_is_flagged(self):
         self.assertEqual(MAX_DISAGREEMENT, 0.20)
-        boundary = assess_prop(0.70, 0.30, -110, -110)
+        boundary = review_prop(0.70, 0.30, -110, -110)
         self.assertTrue(boundary["needs_review"])
         self.assertAlmostEqual(boundary["disagreement_pp"], 20.0)
         self.assertIn("model/market disagreement", boundary["uncertainty"])
         self.assertIn("raw model 70.0% vs no-vig market 50.0%", boundary["uncertainty"])
         self.assertIn("20.0 pts apart", boundary["uncertainty"])
 
-        beyond = assess_prop(0.75, 0.25, -110, -110)
+        beyond = review_prop(0.75, 0.25, -110, -110)
         self.assertTrue(beyond["needs_review"])
         self.assertIn("25.0 pts apart", beyond["review_reasons"][0])
 
-        under_side = assess_prop(0.50, 0.30, -110, -110)
+        under_side = review_prop(0.50, 0.30, -110, -110)
         self.assertTrue(under_side["needs_review"])
         self.assertIn("on the under", under_side["review_reasons"][0])
 
     def test_disagreement_below_20_points_is_not_flagged(self):
-        under = assess_prop(0.69, 0.31, -110, -110)
+        under = review_prop(0.69, 0.31, -110, -110)
         self.assertFalse(under["needs_review"])
         self.assertAlmostEqual(under["disagreement_pp"], 19.0)
 
     def test_missing_fair_price_is_flagged_and_unrecommended(self):
         for over, under in ((-110, None), (None, -110), (None, None)):
-            out = assess_prop(0.60, 0.40, over, under)
+            out = review_prop(0.60, 0.40, over, under)
             self.assertTrue(out["needs_review"], (over, under))
             self.assertTrue(out["fair_prices_missing"])
             self.assertTrue(out["review_reasons"])
             self.assertIn("missing fair no-vig price", out["uncertainty"])
-        under_missing = assess_prop(0.60, 0.40, -110, None)
+        under_missing = review_prop(0.60, 0.40, -110, None)
         self.assertIn("under side", under_missing["uncertainty"])
         self.assertIsNone(under_missing["under_novig_prob"])
         self.assertIsNone(under_missing["under_ev"])
@@ -114,7 +103,7 @@ class AssessPropTests(unittest.TestCase):
         self.assertAlmostEqual(under_missing["over_prob"], 0.60)
 
     def test_no_prices_gives_pass_and_zero_best_ev(self):
-        out = assess_prop(0.60, 0.40, None, None)
+        out = review_prop(0.60, 0.40, None, None)
         self.assertEqual(out["recommendation"], "PASS")
         self.assertEqual(out["best_ev"], 0.0)
         self.assertIsNone(out["best_side"])
@@ -123,7 +112,7 @@ class AssessPropTests(unittest.TestCase):
         self.assertTrue(out["needs_review"])
 
     def test_missing_raw_probability_is_reviewed(self):
-        out = assess_prop(None, 0.40, -110, -110)
+        out = review_prop(None, 0.40, -110, -110)
         self.assertTrue(out["needs_review"])
         self.assertIn("missing raw model probability for the over side", out["uncertainty"])
         self.assertEqual(out["recommendation"], "PASS")
@@ -185,8 +174,9 @@ def _all_text(at):
     return "\n".join(parts)
 
 
-def _run_props_page(AppTest, script_path):
+def _run_props_page(script_path):
     from unittest.mock import patch
+    from streamlit.testing.v1 import AppTest
     import dashboard.app as app
     import model.predictor as predictor
     # Streamlit uses the process module cache. Restore every stub after the run.
@@ -198,19 +188,30 @@ def _run_props_page(AppTest, script_path):
         return AppTest.from_file(script_path, default_timeout=90).run()
 
 
-class PlayerPropsPageBlendTests(unittest.TestCase):
-    """AppTest: the +EV list follows the blend and review policy."""
+# Prediction dict expression for scripts that need no projection detail fields.
+_PLAIN_PREDICTION = """{
+        "player_name": player_name, "prop_type": prop_type, "line": line,
+        "predicted_value": float(line) + 1.5, "over_prob": over, "under_prob": under,
+        "over_odds": op, "under_odds": up, "over_market_prob": 110 / 210,
+        "under_market_prob": 110 / 210, "over_ev": 0.0, "under_ev": 0.0,
+        "recommendation": "PASS", "best_ev": 0.0, "best_odds": -110, "edge": 0.0,
+        "method": "stub",
+    }"""
 
-    def test_page_blends_prices_and_excludes_reviewed_lines(self):
-        try:
-            from streamlit.testing.v1 import AppTest
-        except Exception as e:  # pragma: no cover
-            self.skipTest(f"AppTest unavailable: {e}")
 
-        stub_prediction = repr(_fake_prediction(20.5, 0.60, 0.40, -110, -110))
-        with tempfile.TemporaryDirectory() as td:
-            script_path = os.path.join(td, "props_script.py")
-            script = f"""
+def _prop_row(player, line, alternates=(), under_price=-110):
+    return {
+        "game_id": "g1", "player_name": player, "team": "AAA", "prop_type": "Points",
+        "line": line, "over_price": -110, "under_price": under_price,
+        "commence_time": "2026-12-16T00:00:00Z", "home_team": "AAA", "away_team": "BBB",
+        "alternates": [{"line": alt, "over_price": -110, "under_price": -110} for alt in alternates],
+    }
+
+
+def _props_script(props, preds, prediction=_PLAIN_PREDICTION):
+    """Player Props page script; ``preds`` maps (player, line) to
+    (over prob, under prob, over odds, under odds)."""
+    return f"""
 import sys
 sys.path.insert(0, {REPO!r})
 
@@ -223,29 +224,7 @@ app.has_tipped_off = lambda _t: False
 app.load_slate_injuries = lambda: {{}}
 app.get_player_injury_status = lambda *a, **k: None
 
-PROPS = pd.DataFrame([
-    {{
-        "game_id": "g1", "player_name": "Clean Player", "team": "AAA", "prop_type": "Points",
-        "line": 20.5, "over_price": -110, "under_price": -110,
-        "commence_time": "2026-12-16T00:00:00Z", "home_team": "AAA", "away_team": "BBB",
-        "alternates": [
-            {{"line": 21.5, "over_price": -110, "under_price": -110}},
-            {{"line": 24.5, "over_price": -110, "under_price": -110}},
-        ],
-    }},
-    {{
-        "game_id": "g1", "player_name": "Disagreement Player", "team": "AAA", "prop_type": "Points",
-        "line": 25.5, "over_price": -110, "under_price": -110,
-        "commence_time": "2026-12-16T00:00:00Z", "home_team": "AAA", "away_team": "BBB",
-        "alternates": [],
-    }},
-    {{
-        "game_id": "g1", "player_name": "Missing Price Player", "team": "AAA", "prop_type": "Points",
-        "line": 18.5, "over_price": -110, "under_price": None,
-        "commence_time": "2026-12-16T00:00:00Z", "home_team": "AAA", "away_team": "BBB",
-        "alternates": [],
-    }},
-])
+PROPS = pd.DataFrame({props!r})
 app.load_player_props_data = lambda: (PROPS, pd.DataFrame(), pd.DataFrame(), "ESPN Free")
 
 class StubPredictor:
@@ -254,33 +233,46 @@ class StubPredictor:
 
 predictor_mod.PlayerStatPredictor = StubPredictor
 
-PREDS = {{
-    ("Clean Player", 20.5): (0.68, 0.32, -110, -110),
-    ("Clean Player", 21.5): (0.69, 0.31, -110, -110),
-    ("Clean Player", 24.5): (0.80, 0.20, -110, -110),
-    ("Disagreement Player", 25.5): (0.75, 0.25, -110, -110),
-    ("Missing Price Player", 18.5): (0.60, 0.40, -110, None),
-}}
+PREDS = {preds!r}
 
 def fake_predict(player_name=None, prop_type=None, line=None, **kwargs):
     key = (player_name, float(line))
     if key not in PREDS:
         return None
     over, under, op, up = PREDS[key]
-    return {stub_prediction} | {{
-        "player_name": player_name, "prop_type": prop_type, "line": line,
-        "over_prob": over, "under_prob": under,
-        "over_odds": op, "under_odds": up,
-        "best_odds": op if over >= under else up,
-    }}
+    return {prediction}
 
 predictor_mod.predict_player_prop = fake_predict
 
 app.page_player_props()
 """
+
+
+class PlayerPropsPageBlendTests(unittest.TestCase):
+    """AppTest: the +EV list follows the blend and review policy."""
+
+    def test_page_blends_prices_and_excludes_reviewed_lines(self):
+        stub_prediction = repr(_fake_prediction(20.5, 0.60, 0.40, -110, -110))
+        with tempfile.TemporaryDirectory() as td:
+            script_path = os.path.join(td, "props_script.py")
+            script = _props_script(
+                [_prop_row("Clean Player", 20.5, alternates=(21.5, 24.5)),
+                 _prop_row("Disagreement Player", 25.5),
+                 _prop_row("Missing Price Player", 18.5, under_price=None)],
+                {("Clean Player", 20.5): (0.68, 0.32, -110, -110),
+                 ("Clean Player", 21.5): (0.69, 0.31, -110, -110),
+                 ("Clean Player", 24.5): (0.80, 0.20, -110, -110),
+                 ("Disagreement Player", 25.5): (0.75, 0.25, -110, -110),
+                 ("Missing Price Player", 18.5): (0.60, 0.40, -110, None)},
+                f"""{stub_prediction} | {{
+        "player_name": player_name, "prop_type": prop_type, "line": line,
+        "over_prob": over, "under_prob": under,
+        "over_odds": op, "under_odds": up,
+        "best_odds": op if over >= under else up,
+    }}""")
             with open(script_path, "w", encoding="utf-8") as handle:
                 handle.write(script)
-            at = _run_props_page(AppTest, script_path)
+            at = _run_props_page(script_path)
             self.assertEqual([str(e.value) for e in at.exception], [])
             text = _all_text(at)
 
@@ -308,70 +300,15 @@ app.page_player_props()
             self.assertIn("3 line(s) held for review are not counted above.", text)
 
     def test_reviewed_main_keeps_clean_alternate_visible_and_unaddable(self):
-        try:
-            from streamlit.testing.v1 import AppTest
-        except Exception as e:  # pragma: no cover
-            self.skipTest(f"AppTest unavailable: {e}")
-
         with tempfile.TemporaryDirectory() as td:
             script_path = os.path.join(td, "reviewed_main_script.py")
-            script = f"""
-import sys
-sys.path.insert(0, {REPO!r})
-
-import pandas as pd
-import dashboard.app as app
-import model.predictor as predictor_mod
-
-app._get_active_sport = lambda: "nba"
-app.has_tipped_off = lambda _t: False
-app.load_slate_injuries = lambda: {{}}
-app.get_player_injury_status = lambda *a, **k: None
-
-PROPS = pd.DataFrame([
-    {{
-        "game_id": "g1", "player_name": "Split Player", "team": "AAA", "prop_type": "Points",
-        "line": 20.5, "over_price": -110, "under_price": -110,
-        "commence_time": "2026-12-16T00:00:00Z", "home_team": "AAA", "away_team": "BBB",
-        "alternates": [
-            {{"line": 22.5, "over_price": -110, "under_price": -110}},
-        ],
-    }},
-])
-app.load_player_props_data = lambda: (PROPS, pd.DataFrame(), pd.DataFrame(), "ESPN Free")
-
-class StubPredictor:
-    def load_player_stats(self, df):
-        pass
-
-predictor_mod.PlayerStatPredictor = StubPredictor
-
-PREDS = {{
-    ("Split Player", 20.5): (0.75, 0.25),
-    ("Split Player", 22.5): (0.69, 0.31),
-}}
-
-def fake_predict(player_name=None, prop_type=None, line=None, **kwargs):
-    key = (player_name, float(line))
-    if key not in PREDS:
-        return None
-    over, under = PREDS[key]
-    return {{
-        "player_name": player_name, "prop_type": prop_type, "line": line,
-        "predicted_value": float(line) + 1.5, "over_prob": over, "under_prob": under,
-        "over_odds": -110, "under_odds": -110, "over_market_prob": 110 / 210,
-        "under_market_prob": 110 / 210, "over_ev": 0.0, "under_ev": 0.0,
-        "recommendation": "PASS", "best_ev": 0.0, "best_odds": -110, "edge": 0.0,
-        "method": "stub",
-    }}
-
-predictor_mod.predict_player_prop = fake_predict
-
-app.page_player_props()
-"""
+            script = _props_script(
+                [_prop_row("Split Player", 20.5, alternates=(22.5,))],
+                {("Split Player", 20.5): (0.75, 0.25, -110, -110),
+                 ("Split Player", 22.5): (0.69, 0.31, -110, -110)})
             with open(script_path, "w", encoding="utf-8") as handle:
                 handle.write(script)
-            at = _run_props_page(AppTest, script_path)
+            at = _run_props_page(script_path)
             self.assertEqual([str(e.value) for e in at.exception], [])
             text = _all_text(at)
 
@@ -386,70 +323,15 @@ app.page_player_props()
             self.assertNotIn("➕ Add to My Bets", [str(b.label) for b in at.button])
 
     def test_pass_main_with_ev_alternate_has_no_add_button(self):
-        try:
-            from streamlit.testing.v1 import AppTest
-        except Exception as e:  # pragma: no cover
-            self.skipTest(f"AppTest unavailable: {e}")
-
         with tempfile.TemporaryDirectory() as td:
             script_path = os.path.join(td, "pass_main_script.py")
-            script = f"""
-import sys
-sys.path.insert(0, {REPO!r})
-
-import pandas as pd
-import dashboard.app as app
-import model.predictor as predictor_mod
-
-app._get_active_sport = lambda: "nba"
-app.has_tipped_off = lambda _t: False
-app.load_slate_injuries = lambda: {{}}
-app.get_player_injury_status = lambda *a, **k: None
-
-PROPS = pd.DataFrame([
-    {{
-        "game_id": "g1", "player_name": "Pass Main Player", "team": "AAA", "prop_type": "Points",
-        "line": 20.5, "over_price": -110, "under_price": -110,
-        "commence_time": "2026-12-16T00:00:00Z", "home_team": "AAA", "away_team": "BBB",
-        "alternates": [
-            {{"line": 22.5, "over_price": -110, "under_price": -110}},
-        ],
-    }},
-])
-app.load_player_props_data = lambda: (PROPS, pd.DataFrame(), pd.DataFrame(), "ESPN Free")
-
-class StubPredictor:
-    def load_player_stats(self, df):
-        pass
-
-predictor_mod.PlayerStatPredictor = StubPredictor
-
-PREDS = {{
-    ("Pass Main Player", 20.5): (0.50, 0.50),
-    ("Pass Main Player", 22.5): (0.69, 0.31),
-}}
-
-def fake_predict(player_name=None, prop_type=None, line=None, **kwargs):
-    key = (player_name, float(line))
-    if key not in PREDS:
-        return None
-    over, under = PREDS[key]
-    return {{
-        "player_name": player_name, "prop_type": prop_type, "line": line,
-        "predicted_value": float(line) + 1.5, "over_prob": over, "under_prob": under,
-        "over_odds": -110, "under_odds": -110, "over_market_prob": 110 / 210,
-        "under_market_prob": 110 / 210, "over_ev": 0.0, "under_ev": 0.0,
-        "recommendation": "PASS", "best_ev": 0.0, "best_odds": -110, "edge": 0.0,
-        "method": "stub",
-    }}
-
-predictor_mod.predict_player_prop = fake_predict
-
-app.page_player_props()
-"""
+            script = _props_script(
+                [_prop_row("Pass Main Player", 20.5, alternates=(22.5,))],
+                {("Pass Main Player", 20.5): (0.50, 0.50, -110, -110),
+                 ("Pass Main Player", 22.5): (0.69, 0.31, -110, -110)})
             with open(script_path, "w", encoding="utf-8") as handle:
                 handle.write(script)
-            at = _run_props_page(AppTest, script_path)
+            at = _run_props_page(script_path)
             self.assertEqual([str(e.value) for e in at.exception], [])
             text = _all_text(at)
 

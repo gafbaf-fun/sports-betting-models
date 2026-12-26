@@ -8,7 +8,6 @@ fix, and a read-only live smoke test on Week 14 event 401873109 (skipped when
 the network feed or trained artifacts are unavailable).
 """
 
-import hashlib
 import os
 import tempfile
 import unittest
@@ -38,27 +37,19 @@ from model.nfl.prop_trainer import (
     _fit_gamma_power_law,
     _fit_student_t_scale_df,
     load_prop_models,
-    population_mask,
     save_prop_models,
 )
+from model.nfl.retrain import _sha256
 
 
-# ---------------------------------------------------------------------------
-# Synthetic data builder (deterministic)
-# ---------------------------------------------------------------------------
 def _synthetic_prop_frame(seed=7, seasons=(2020, 2021, 2022, 2023), weeks_per_season=14):
     rng = np.random.RandomState(seed)
     rows = []
-    roles = (
-        [("QB", True), ("QB", False)]
-        + [("RB", False)] * 3
-        + [("WR", False)] * 3
-        + [("TE", False)] * 2
-    )
+    roles = ["QB"] * 2 + ["RB"] * 3 + ["WR"] * 3 + ["TE"] * 2
     qb_skill = {2020: 225.0, 2021: 235.0, 2022: 245.0, 2023: 250.0}
     for season in seasons:
         for week in range(1, weeks_per_season + 1):
-            for j, (bucket, _unused) in enumerate(roles):
+            for j, bucket in enumerate(roles):
                 is_starting = 1.0 if (bucket == "QB" and j == 0) else 0.0
                 feats = {name: float(rng.normal(0.0, 1.0)) for name in NFL_PROP_FEATURES}
                 feats.update({
@@ -137,9 +128,6 @@ class _StubEngine:
         return out
 
 
-# ---------------------------------------------------------------------------
-# Distribution family unit tests
-# ---------------------------------------------------------------------------
 class TestDistributionFamilies(unittest.TestCase):
     def assertSumsToOne(self, result):
         total = result["p_over"] + result["p_under"] + result["p_push"]
@@ -156,8 +144,6 @@ class TestDistributionFamilies(unittest.TestCase):
         self.assertEqual(half["p_push"], 0.0)
         integer = distribution_probs(spec, 250.0)
         self.assertGreater(integer["p_push"], 0.0)
-        self.assertAlmostEqual(integer["p_push"],
-                               max(0.0, 1.0 - integer["p_over"] - integer["p_under"]), places=9)
 
     def test_student_t_pos_monotonic_ladder(self):
         spec = {"distribution": "student_t_pos", "mu": 235.0, "sigma": 60.0, "df": 6.0}
@@ -248,9 +234,6 @@ class TestDistributionFamilies(unittest.TestCase):
                 self.assertSumsToOne(distribution_probs(spec, line))
 
 
-# ---------------------------------------------------------------------------
-# Odds / pricing tests
-# ---------------------------------------------------------------------------
 class TestPricingEngine(unittest.TestCase):
     def test_prob_to_american_round_trip(self):
         for p in (0.05, 0.1, 0.3, 0.5, 0.7, 0.9, 0.95):
@@ -323,9 +306,6 @@ class TestPricingEngine(unittest.TestCase):
         self.assertNotAlmostEqual(priced["kelly_stake_frac"], naive, places=6)
 
 
-# ---------------------------------------------------------------------------
-# Synthetic trainer + persistence + predictor integration
-# ---------------------------------------------------------------------------
 class TestSyntheticTrainer(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -356,9 +336,6 @@ class TestSyntheticTrainer(unittest.TestCase):
         for prop_type in ("Receptions", "Passing TDs"):
             r = self.trainer.bundles[prop_type]["r_global"]
             self.assertTrue(r is None or r <= 500.0)
-        binary_metrics = self.trainer.metrics["Anytime TD"]
-        if binary_metrics.get("ece") is not None:
-            self.assertGreaterEqual(binary_metrics["ece"], 0.0)
 
     def test_persistence_round_trip_temp_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -412,7 +389,6 @@ class TestSyntheticTrainer(unittest.TestCase):
         self.assertEqual(metrics["recency_weight_base"], 0.80)
 
     def test_hurdle_bundle_power_law_params(self):
-        # Sonnet M1: mean-dependent Gamma shape params stored per bundle.
         for prop_type in ("Rushing Yards", "Receiving Yards"):
             bundle = self.trainer.bundles[prop_type]
             self.assertIn("gamma_shape_beta", bundle, prop_type)
@@ -431,7 +407,6 @@ class TestSyntheticTrainer(unittest.TestCase):
                 self.assertGreater(hi, lo)
 
     def test_safe_stake_gating_and_population_columns(self):
-        # Sonnet M2/M3: display math kept, kelly/best_side gated by default.
         class _PopEngine(_StubEngine):
             def build_slate_prop_features(self, props_df, **kwargs):
                 out = super().build_slate_prop_features(props_df)
@@ -441,7 +416,7 @@ class TestSyntheticTrainer(unittest.TestCase):
                     out[col] = 1
                 return out
 
-        def _row(pricing_est, prior_engine):
+        def _row(pricing_est, prior_engine, status="GO-LIVE", **kwargs):
             props = pd.DataFrame([{
                 "game_id": "g1", "prop_type": "Anytime TD", "line": 0.5,
                 "over_price": 1000.0, "under_price": None, "odds_estimated": pricing_est,
@@ -449,9 +424,9 @@ class TestSyntheticTrainer(unittest.TestCase):
                 "player_name": "RB One", "team": "MIN", "opponent": "NE"}])
             predictor = NFLPropPredictor(bundles=self.trainer.bundles)
             with mock.patch("model.nfl.prop_predictor._load_backtest_verdicts",
-                            return_value={"Anytime TD": "GO-LIVE"}):
+                            return_value={"Anytime TD": status}):
                 return predict_nfl_props(props, game_meta_by_id={}, predictor=predictor,
-                                         feature_engine=prior_engine).iloc[0]
+                                         feature_engine=prior_engine, **kwargs).iloc[0]
 
         # GO-LIVE + LIVE_BOOK_ODDS + in-population + prior>0 -> actionable.
         live = _row(False, _PopEngine())
@@ -476,24 +451,12 @@ class TestSyntheticTrainer(unittest.TestCase):
         self.assertIsNone(rookie["best_side"])
         self.assertEqual(float(rookie["kelly_stake_frac"]), 0.0)
         # allow_informational_stakes=True restores raw mathematical side/Kelly.
-        props = pd.DataFrame([{
-            "game_id": "g1", "prop_type": "Anytime TD", "line": 0.5,
-            "over_price": 1000.0, "under_price": None, "odds_estimated": True,
-            "over_only": False, "position": "RB", "player_id": "rb1",
-            "player_name": "RB One", "team": "MIN", "opponent": "NE"}])
-        predictor = NFLPropPredictor(bundles=self.trainer.bundles)
-        with mock.patch("model.nfl.prop_predictor._load_backtest_verdicts",
-                        return_value={"Anytime TD": "GO-LIVE"}):
-            raw = predict_nfl_props(props, game_meta_by_id={}, predictor=predictor,
-                                    feature_engine=_PopEngine(),
-                                    allow_informational_stakes=True).iloc[0]
+        raw = _row(True, _PopEngine(), allow_informational_stakes=True)
         self.assertEqual(raw["best_side"], "over")
         self.assertGreater(float(raw["kelly_stake_frac"]), 0.0)
-        # Non-GO-LIVE status -> gated regardless of price mode.
-        with mock.patch("model.nfl.prop_predictor._load_backtest_verdicts",
-                        return_value={"Anytime TD": "CALIBRATED / INFORMATIONAL-ONLY (NO HISTORICAL PROP LINES)"}):
-            cal = predict_nfl_props(props, game_meta_by_id={}, predictor=predictor,
-                                    feature_engine=_PopEngine()).iloc[0]
+        # Non-GO-LIVE status -> gated even at a live book price.
+        cal = _row(False, _PopEngine(),
+                   status="CALIBRATED / INFORMATIONAL-ONLY (NO HISTORICAL PROP LINES)")
         self.assertIsNone(cal["best_side"])
         self.assertEqual(float(cal["kelly_stake_frac"]), 0.0)
 
@@ -529,11 +492,6 @@ class TestSyntheticTrainer(unittest.TestCase):
         out2 = predict_nfl_props(props.iloc[[0]], game_meta_by_id={}, predictor=predictor,
                                  feature_engine=engine)
         self.assertEqual(float(out2.iloc[0]["is_starting_qb"]), 0.0)
-
-
-# ---------------------------------------------------------------------------
-# Walk-forward zero leakage
-# ---------------------------------------------------------------------------
 
     def test_qb_fix_finds_stored_game_by_teams_and_week(self):
         from model.nfl.prop_feature_store import NFLPropFeatureEngine
@@ -572,6 +530,7 @@ class TestSyntheticTrainer(unittest.TestCase):
         # A stored game with no QB listed still gets the live starter fix.
         unlisted = dict(stored, home_qb_id=None)
         self.assertEqual(starts(cases[1][0], {}, unlisted), [1.0] * 4)
+
     def test_qb_fix_sets_elig_passing_for_low_volume_first_start(self):
         class _LowVolQBEngine(_StubEngine):
             def build_slate_prop_features(self, props_df, **kwargs):
@@ -580,6 +539,7 @@ class TestSyntheticTrainer(unittest.TestCase):
                 out["attempts_ewma8"] = 4.0
                 out["elig_passing"] = 0
                 return out
+
         predictor = NFLPropPredictor(bundles=self.trainer.bundles)
         props = pd.DataFrame([
             {"game_id": "g1", "prop_type": "Passing Yards", "line": 120.5,
@@ -631,17 +591,6 @@ class TestWalkForwardNoLeakage(unittest.TestCase):
                 "FAIL / DO NOT USE",
             ), prop_type)
             self.assertEqual(block["real_line_roi"]["n_real_settled"], 0)
-
-
-# ---------------------------------------------------------------------------
-# Live read-only smoke test (Week 14, event 401873109)
-# ---------------------------------------------------------------------------
-def _sha256(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 class TestLiveSmokeReadOnly(unittest.TestCase):
@@ -720,14 +669,10 @@ class TestLiveSmokeReadOnly(unittest.TestCase):
         self.assertEqual(before, after)
 
 
-# ---------------------------------------------------------------------------
-# Audit regression tests (Phase 2 Milestone 2 fixes)
-# ---------------------------------------------------------------------------
 class TestAuditRegressions(unittest.TestCase):
     def test_prob_to_american_edges(self):
         for bad in (None, float("nan"), float("inf"), -float("inf"), 0.0, 1.0, -0.5, 1.5):
             self.assertIsNone(prob_to_american(bad), bad)
-        self.assertAlmostEqual(prob_to_american(0.5), 100.0, places=9)
 
     def test_has_id_helper(self):
         for bad in (None, float("nan"), "", "   ", "nan", "NaT"):

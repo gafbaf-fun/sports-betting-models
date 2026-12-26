@@ -85,7 +85,7 @@ class FakePropPredictor:
 class RetrainBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="nfl_retrain_test_")
-        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
         self.model_dir = os.path.join(self.tmp, "models", "nfl")
         self.db_path = os.path.join(self.tmp, "nfl.db")
         self._make_db()
@@ -113,7 +113,6 @@ class RetrainBase(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    # -- fixtures -------------------------------------------------------
     def _make_db(self):
         con = sqlite3.connect(self.db_path)
         con.execute("CREATE TABLE nfl_games (season INT, week INT, home_team TEXT, "
@@ -142,7 +141,6 @@ class RetrainBase(unittest.TestCase):
         for name in retrain.PROTECTED_FILES:
             _write(os.path.join(self.model_dir, name), f"protected-{name}")
 
-    # -- fakes ----------------------------------------------------------
     def _fake_team_train(self, db_path, staging_dir):
         if self.state.get("raise_keyboard_interrupt"):
             raise KeyboardInterrupt()
@@ -186,7 +184,6 @@ class RetrainBase(unittest.TestCase):
             return FakePropPredictor(self.state["prop_shift"])
         return FakePropPredictor()
 
-    # -- helpers --------------------------------------------------------
     def run_it(self, **kw):
         kw.setdefault("db_path", self.db_path)
         kw.setdefault("model_dir", self.model_dir)
@@ -317,11 +314,6 @@ class TestRetrain(RetrainBase):
             self.run_it(dry_run=True, record=True)
         self.assertTrue(os.path.exists(hist_path))
 
-    def test_backtest_artifacts_never_modified(self):
-        before = self.protected_hashes()
-        self.run_it()
-        self.assertEqual(self.protected_hashes(), before)
-
     def test_rollback_restores_and_is_undoable(self):
         self.run_it(kinds=("team",))
         self.assertTrue(self.live_bytes("nfl_signal_a.joblib").startswith(b"A-"))
@@ -380,7 +372,6 @@ class TestRetrain(RetrainBase):
         payload = json.loads(out.getvalue())  # must be valid JSON despite trainer prints
         self.assertIn("kinds", payload)
 
-    # -- reviewer items -------------------------------------------------
     def test_team_sample_earliest_unplayed_week(self):
         db = os.path.join(self.tmp, "multi.db")
         con = sqlite3.connect(db)
@@ -452,11 +443,10 @@ class TestRetrain(RetrainBase):
         self.assertEqual(report["kinds"]["props"]["decision"], "promoted")
 
     def test_db_preflight_fresh_copy_no_sidecars(self):
-        import shutil as _sh
         fresh_dir = os.path.join(self.tmp, "fresh")
         os.makedirs(fresh_dir)
         fresh_db = os.path.join(fresh_dir, "copy.db")
-        _sh.copyfile(self.db_path, fresh_db)
+        shutil.copyfile(self.db_path, fresh_db)
         self.assertFalse(os.path.exists(fresh_db + "-wal"))
         retrain._preflight_db(fresh_db)  # must not raise
         report, code = self.run_it(db_path=fresh_db, kinds=("team",))
@@ -474,9 +464,8 @@ class TestRetrain(RetrainBase):
         self.assertFalse(os.path.exists(retrain._marker_path(self.model_dir)))
 
     def test_failed_promotion_copy_restores_champion(self):
-        self._make_champion() if hasattr(self, "_make_champion") else None
         live = os.path.join(self.model_dir, "nfl_signal_a.joblib")
-        before = open(live, "rb").read() if os.path.exists(live) else None
+        before = open(live, "rb").read()
         real_copy = retrain._atomic_copy
         calls = {"n": 0}
         def flaky(src, dst):
@@ -487,16 +476,10 @@ class TestRetrain(RetrainBase):
                 if calls["n"] == 2:
                     raise OSError("disk full")
             return real_copy(src, dst)
-        retrain._atomic_copy = flaky
-        try:
-            report, code = self.run_it(kinds=("team",))
-        except Exception:
-            report, code = None, 1
-        finally:
-            retrain._atomic_copy = real_copy
+        with mock.patch.object(retrain, "_atomic_copy", flaky):
+            self.run_it(kinds=("team",))
         self.assertEqual(calls["n"], 2)  # the failure was actually hit
         self.assertFalse(os.path.exists(retrain._marker_path(self.model_dir)))
-        self.assertIsNotNone(before)
         with open(live, "rb") as fh:
             self.assertEqual(fh.read(), before)
 

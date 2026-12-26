@@ -20,16 +20,14 @@ _trained_player_model = None
 _injuries_cache = None
 _injuries_cache_time = 0.0
 _live_ctx_cache = None
-_live_ctx_cache_time = 0.0
 
 
 def reset_predictor_caches():
     """Clear in-memory model and feature caches (useful after retraining)."""
-    global _trained_model, _trained_player_model, _live_ctx_cache, _live_ctx_cache_time
+    global _trained_model, _trained_player_model, _live_ctx_cache
     _trained_model = None
     _trained_player_model = None
     _live_ctx_cache = None
-    _live_ctx_cache_time = 0.0
 
 
 def model_revision():
@@ -87,7 +85,7 @@ def _get_live_feature_context(as_of_date=None):
     Return a TTL-cached (5 min, per as-of date) `LiveFeatureContext` using the exact
     Elo/SRS parameters of the loaded trained team model for train/serve feature parity.
     """
-    global _live_ctx_cache, _live_ctx_cache_time
+    global _live_ctx_cache
     now = time.time()
     key = str(as_of_date)[:10] if as_of_date else None
     if not isinstance(_live_ctx_cache, dict):
@@ -106,7 +104,6 @@ def _get_live_feature_context(as_of_date=None):
             ridge_lambda=fp.get("ridge_lambda", 12.0),
         )
         _live_ctx_cache[key] = (ctx, now)
-        _live_ctx_cache_time = now
         return ctx
     except Exception as e:
         print(f"Warning: could not initialize LiveFeatureContext: {e}")
@@ -264,7 +261,6 @@ def predict_spread(home_team, away_team, spread_point, team_stats_df=None, game_
 class PlayerStatPredictor:
     """Fast lookup store for player season averages and stat standard deviations."""
 
-    PROP_TO_STAT = PROP_TO_STAT
     _DEFAULT_STDS = {
         "pts": 6.5, "reb": 2.8, "ast": 2.2, "fg3m": 1.4, "blk": 0.9, "stl": 0.8, "tov": 1.2,
     }
@@ -305,7 +301,7 @@ class PlayerStatPredictor:
         row = self.get_player_row(player_name)
         if row is None:
             return (None, None)
-        stat_key = self.PROP_TO_STAT.get(prop_type, prop_type.lower())
+        stat_key = PROP_TO_STAT.get(prop_type, prop_type.lower())
         avg = row.get(stat_key, 0)
         std = row.get(f"std_{stat_key}", max(avg * 0.35, self._DEFAULT_STDS.get(stat_key, 2.0)))
         return avg, std
@@ -378,21 +374,12 @@ def predict_player_prop(
                 v = player_avg.get(k)
                 if v is None or (isinstance(v, float) and np.isnan(v)):
                     continue
-                try:
-                    parsed = parse_minutes(v)
-                except Exception:
-                    parsed = None
-                if parsed is not None and not (isinstance(parsed, float) and np.isnan(parsed)):
-                    if float(parsed) == 0.0:
-                        # parse_minutes returns 0.0 for garbage/missing; keep only explicit numeric zeros.
-                        if isinstance(v, str):
-                            s = v.strip()
-                            if not s or not any(ch.isdigit() for ch in s):
-                                continue
-                        elif v is None or (isinstance(v, float) and np.isnan(v)):
-                            continue
-                    season_min_fallback = float(parsed)
-                    break
+                parsed = parse_minutes(v)
+                # parse_minutes returns 0.0 for garbage/missing; keep only explicit numeric zeros.
+                if parsed == 0.0 and isinstance(v, str) and not any(ch.isdigit() for ch in v):
+                    continue
+                season_min_fallback = float(parsed)
+                break
             for k in ("returning_from_absence", "return_from_absence", "recently_returned"):
                 if k in player_avg and player_avg.get(k) is not None:
                     returning_from_absence_fallback = bool(player_avg.get(k))

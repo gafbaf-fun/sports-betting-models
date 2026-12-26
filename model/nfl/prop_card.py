@@ -57,17 +57,15 @@ from model.nfl.config import normalize_nfl_team_abbrev  # noqa: E402
 from model.nfl.data_sync import normalize_nfl_player_name  # noqa: E402
 from model.nfl.espn_odds import fetch_espn_nfl_injuries, fetch_espn_nfl_odds, fetch_espn_nfl_weather  # noqa: E402
 from model.nfl.espn_props import (  # noqa: E402
+    _clean_text,
     _filter_pregame_props,
+    _is_missing,
     best_lines_by_player_prop,
     extract_player_prop_actual,
     fetch_espn_nfl_player_boxscores,
     fetch_nfl_player_props,
 )
-from model.nfl.prop_predictor import predict_nfl_props  # noqa: E402
-try:  # private helper, present in Milestone 2 predictor
-    from model.nfl.prop_predictor import _load_backtest_verdicts  # noqa: E402
-except Exception:  # pragma: no cover
-    _load_backtest_verdicts = None
+from model.nfl.prop_predictor import _load_backtest_verdicts, predict_nfl_props  # noqa: E402
 from model.nfl.weekly_card import (  # noqa: E402
     _atomic_write,
     _completed_score_rows,
@@ -87,18 +85,10 @@ DEFAULT_MAX_PER_PLAYER = 1
 DEFAULT_MAX_PER_GAME = 2
 MAX_WEEKLY_PROP_EXPOSURE = 0.25
 
-# ---------------------------------------------------------------------------
-# Small helpers
-# ---------------------------------------------------------------------------
 
 def _num(value):
     if value is None or isinstance(value, bool):
         return None
-    try:
-        if pd.isna(value):
-            return None
-    except (TypeError, ValueError):
-        pass
     try:
         out = float(value)
     except (TypeError, ValueError):
@@ -107,32 +97,17 @@ def _num(value):
 
 
 def _clean(value):
-    if value is None:
+    if _is_missing(value):
         return None
-    try:
-        if pd.isna(value):
-            return None
-    except (TypeError, ValueError):
-        pass
     if isinstance(value, str):
         text = value.strip()
         return text or None
     return value
 
 
-def _clean_text(value):
-    value = _clean(value)
-    return str(value) if value is not None else None
-
-
 def _bool_value(value, default=None):
-    if value is None:
+    if _is_missing(value):
         return default
-    try:
-        if pd.isna(value):
-            return default
-    except (TypeError, ValueError):
-        pass
     if isinstance(value, str):
         text = value.strip().lower()
         if text in ("true", "1", "yes", "y", "t"):
@@ -155,8 +130,6 @@ def _odds_estimated_value(value):
 def _over_only_value(row):
     """Effective over-only flag. An explicit parseable flag wins; Anytime TD
     rows with no flag default to over-only so an Under/No lean cannot surface."""
-    if not isinstance(row, dict):
-        return False
     parsed = _bool_value(row.get("over_only"), None)
     if parsed is not None:
         return parsed
@@ -183,10 +156,7 @@ def _decimal_odds(odds):
     num = _num(odds)
     if num is None or abs(num) < 100:
         return None
-    try:
-        return round(float(american_to_decimal(num)), 4)
-    except Exception:
-        return None
+    return round(american_to_decimal(num), 4)
 
 
 def _player_key(row, fallback_index=None):
@@ -228,8 +198,6 @@ def _matchup_from_row(row):
 
 def _rows_from_input(value):
     """Coerce a DataFrame / record list / slate dict into a list of dicts."""
-    if value is None:
-        return []
     if isinstance(value, pd.DataFrame):
         return value.to_dict("records") if not value.empty else []
     if isinstance(value, (list, tuple)):
@@ -238,24 +206,15 @@ def _rows_from_input(value):
         for key in ("props_df", "props", "rows", "scored_df", "candidates"):
             if key in value and value.get(key) is not None:
                 return _rows_from_input(value.get(key))
-        return []
     return []
 
 
 def _is_in_population(row):
-    if not isinstance(row, dict) or "in_training_population" not in row:
-        return False
     return _bool_value(row.get("in_training_population"), False) is True
-
-
-def _prior_games(row):
-    return _num(row.get("prior_games")) if isinstance(row, dict) else None
 
 
 def _row_injury_status(row):
     """Player injury status, tolerating a bare ``status`` injury label."""
-    if not isinstance(row, dict):
-        return None
     direct = _clean(row.get("injury_status") or row.get("report_status"))
     if direct is not None:
         return direct
@@ -370,9 +329,6 @@ def _base_row_dict(row):
     }
 
 
-# ---------------------------------------------------------------------------
-# Alt-line ladders
-# ---------------------------------------------------------------------------
 
 def _rung_from_row(row):
     line = _num(row.get("line"))
@@ -416,8 +372,6 @@ def build_alt_line_ladders(scored_df):
     groups = {}
     order = []
     for idx, row in enumerate(rows):
-        if not isinstance(row, dict):
-            continue
         game_key = _clean_text(row.get("game_id"))
         if game_key is None:
             espn = _clean_text(row.get("espn_event_id") or row.get("event_id"))
@@ -511,9 +465,6 @@ def build_alt_line_ladders(scored_df):
     return ladders
 
 
-# ---------------------------------------------------------------------------
-# Slate scoring
-# ---------------------------------------------------------------------------
 
 def _game_meta_from_records(records):
     meta_by_key = {}
@@ -589,15 +540,15 @@ def _game_meta_from_records(records):
     return meta_by_key, metas
 
 
+def _meta_ids(meta):
+    ids = (meta.get("game_id"), meta.get("espn_event_id"))
+    return [cand for value in ids if value is not None for cand in (value, str(value))]
+
+
 def _lookup_weather(weather_by_game, meta):
     if not isinstance(weather_by_game, dict) or not weather_by_game:
         return {}
-    candidates = [
-        meta.get("game_id"),
-        str(meta.get("game_id")) if meta.get("game_id") is not None else None,
-        meta.get("espn_event_id"),
-        str(meta.get("espn_event_id")) if meta.get("espn_event_id") is not None else None,
-    ]
+    candidates = _meta_ids(meta)
     s_num, w_num = _num(meta.get("season")), _num(meta.get("week"))
     h_norm = normalize_nfl_team_abbrev(meta.get("home_team")) or _clean_text(meta.get("home_team"))
     a_norm = normalize_nfl_team_abbrev(meta.get("away_team")) or _clean_text(meta.get("away_team"))
@@ -605,7 +556,7 @@ def _lookup_weather(weather_by_game, meta):
         candidates.append((int(s_num), int(w_num), h_norm, a_norm))
         candidates.append((int(s_num), int(w_num), a_norm, h_norm))
     for cand in candidates:
-        if cand is not None and cand in weather_by_game:
+        if cand in weather_by_game:
             found = weather_by_game[cand]
             return dict(found) if isinstance(found, dict) else {}
     return {}
@@ -651,7 +602,7 @@ def _injury_status_for(row, index):
 
 
 def build_prop_slate_context(filtered_records, odds_records=None, *, season=None, week=None,
-                             season_type=None, db_path=None, now=None, injected=False,
+                             season_type=None, db_path=None, injected=False,
                              injuries_by_team=None, weather_by_game=None):
     """Build game meta / weather / injuries context for prop scoring.
 
@@ -661,7 +612,6 @@ def build_prop_slate_context(filtered_records, odds_records=None, *, season=None
     otherwise the same free ESPN fetches the card makes are attempted and
     failures fall back to empty context exactly as in the card.
     """
-    now = _coerce_now(now)
     filtered_df = pd.DataFrame(list(filtered_records)) if filtered_records is not None else pd.DataFrame()
     # --- Game meta (odds feed when available, props as fallback/fill) ---
     _odds_supplied = odds_records is not None
@@ -674,32 +624,24 @@ def build_prop_slate_context(filtered_records, odds_records=None, *, season=None
                 mapped = _espn_score_query(season, week)
                 if mapped:
                     fetch_season, fetch_week, fetch_type = mapped
-            odds_result = fetch_espn_nfl_odds(
+            odds_frame, _ = fetch_espn_nfl_odds(
                 season=fetch_season, week=fetch_week, season_type=fetch_type,
                 include_completed=False, save_snapshots=False, db_path=db_path,
             )
-            if isinstance(odds_result, tuple):
-                odds_frame = odds_result[0]
-            else:
-                odds_frame = odds_result
-            if isinstance(odds_frame, pd.DataFrame) and len(odds_frame):
-                odds_records = odds_frame.to_dict("records")
-            elif isinstance(odds_frame, (list, tuple)):
-                odds_records = [dict(r) for r in odds_frame if isinstance(r, dict)]
+            odds_records = odds_frame.to_dict("records")
         except Exception:
             odds_records = []
 
     meta_by_id, metas = _game_meta_from_records(odds_records)
     # Fill / create meta from the (filtered) props themselves so a failed
     # odds fetch still leaves complete game context for the featurizer.
-    props_meta_by_id, props_metas = _game_meta_from_records(
+    _, props_metas = _game_meta_from_records(
         filtered_df.to_dict("records") if len(filtered_df) else []
     )
     for pmeta in props_metas:
         existing = None
-        for cand in (pmeta.get("game_id"), str(pmeta.get("game_id")) if pmeta.get("game_id") is not None else None,
-                     pmeta.get("espn_event_id"), str(pmeta.get("espn_event_id")) if pmeta.get("espn_event_id") is not None else None):
-            if cand is not None and cand in meta_by_id:
+        for cand in _meta_ids(pmeta):
+            if cand in meta_by_id:
                 existing = meta_by_id[cand]
                 break
         if existing is None:
@@ -711,11 +653,8 @@ def build_prop_slate_context(filtered_records, odds_records=None, *, season=None
                     existing[field] = pmeta[field]
             if not existing.get("matchup") and pmeta.get("matchup"):
                 existing["matchup"] = pmeta["matchup"]
-        for cand in (pmeta.get("game_id"), str(pmeta.get("game_id")) if pmeta.get("game_id") is not None else None,
-                     pmeta.get("espn_event_id"), str(pmeta.get("espn_event_id")) if pmeta.get("espn_event_id") is not None else None):
-            if cand is not None:
-                meta_by_id[cand] = existing
-    _ = props_meta_by_id
+        for cand in _meta_ids(pmeta):
+            meta_by_id[cand] = existing
 
     # --- Weather normalization (non-mutating, identical to weekly_card) ---
     records = filtered_df.to_dict("records")
@@ -731,7 +670,6 @@ def build_prop_slate_context(filtered_records, odds_records=None, *, season=None
     normalized_weather = {}
     for meta in metas:
         weather = _lookup_weather(weather_by_game, meta)
-        weather = dict(weather) if isinstance(weather, dict) else {}
         is_indoor = bool(meta.get("indoor") or (weather or {}).get("indoor"))
         if is_indoor:
             weather = {
@@ -742,10 +680,8 @@ def build_prop_slate_context(filtered_records, odds_records=None, *, season=None
                 "precip_pct": 0.0,
             }
             meta["indoor"] = True
-        for cand in (meta.get("game_id"), str(meta.get("game_id")) if meta.get("game_id") is not None else None,
-                     meta.get("espn_event_id"), str(meta.get("espn_event_id")) if meta.get("espn_event_id") is not None else None):
-            if cand is not None:
-                normalized_weather[cand] = weather
+        for cand in _meta_ids(meta):
+            normalized_weather[cand] = weather
 
     # --- Injuries ---
     if injuries_by_team is None and not injected:
@@ -776,15 +712,11 @@ def score_nfl_props_slate(season=None, week=None, season_type=None, source="auto
     fetched_label = None
 
     if props_df is None:
-        result = fetch_nfl_player_props(
+        props_df, fetched_label = fetch_nfl_player_props(
             season=season, week=week, season_type=season_type, source=source,
             include_alternates=include_alternates, include_completed=include_completed,
             save_snapshots=save_snapshots, db_path=db_path, now=now,
         )
-        if isinstance(result, tuple):
-            props_df, fetched_label = result[0], result[1] if len(result) > 1 else None
-        else:
-            props_df = result
     if props_df is None:
         props_df = pd.DataFrame()
     elif not isinstance(props_df, pd.DataFrame):
@@ -839,7 +771,7 @@ def score_nfl_props_slate(season=None, week=None, season_type=None, source="auto
         filtered_df.to_dict("records") if len(filtered_df) else [],
         odds_records=_odds_records,
         season=season, week=week, season_type=season_type, db_path=db_path,
-        now=now, injected=injected,
+        injected=injected,
         injuries_by_team=injuries_by_team, weather_by_game=weather_by_game,
     )
     meta_by_id = _ctx["game_meta_by_id"]
@@ -860,10 +792,6 @@ def score_nfl_props_slate(season=None, week=None, season_type=None, source="auto
         model_dir=model_dir,
         allow_informational_stakes=False,
     )
-    if scored is None:
-        scored = pd.DataFrame()
-    elif not isinstance(scored, pd.DataFrame):
-        scored = pd.DataFrame(list(scored))
     scored = scored.copy()
 
     injury_idx = _injury_index(injuries_by_team or {})
@@ -886,7 +814,7 @@ def score_nfl_props_slate(season=None, week=None, season_type=None, source="auto
             verdict = _clean(group["model_status"].iloc[0]) if len(group) else None
             if _clean_text(prop_type):
                 go_live_markets[str(prop_type)] = verdict or "INFORMATIONAL-ONLY"
-    if not go_live_markets and _load_backtest_verdicts is not None:
+    if not go_live_markets:
         try:
             go_live_markets = dict(_load_backtest_verdicts(model_dir=model_dir) or {})
         except Exception:
@@ -967,9 +895,6 @@ def save_nfl_scored_props(scored_slate, path=NFL_SCORED_PROPS_PATH):
     return _atomic_write(path, _jsonable(payload))
 
 
-# ---------------------------------------------------------------------------
-# Card assembly (honest two-tier)
-# ---------------------------------------------------------------------------
 
 def _pick_dict(row, side, ev, odds, prob, stake, badge, is_informational):
     pick = _base_row_dict(row)
@@ -1083,7 +1008,7 @@ def assemble_nfl_prop_card(scored_slate, bankroll=100.0, max_picks=DEFAULT_PROP_
         if not _is_in_population(row):
             pop_blocked.add(idx)
             add_passed(idx, "out of training population (rookie/out-of-population)")
-        elif (_prior_games(row) or 0.0) <= 0:
+        elif (_num(row.get("prior_games")) or 0.0) <= 0:
             pop_blocked.add(idx)
             add_passed(idx, "no prior games (rookie)")
 
@@ -1093,6 +1018,30 @@ def assemble_nfl_prop_card(scored_slate, bankroll=100.0, max_picks=DEFAULT_PROP_
         if not allow_questionable and idx in questionable_blocked:
             return True
         return False
+
+    def _best_per_group(eligible, score, reason):
+        """Highest-scoring row per player/prop; ties keep the earlier row."""
+        best = {}
+        for idx in eligible:
+            group_key = (player_keys[idx], _clean_text(rows[idx].get("prop_type")) or "")
+            current = best.get(group_key)
+            if current is None:
+                best[group_key] = idx
+            elif score(rows[idx]) > score(rows[current]):
+                add_passed(current, reason)
+                best[group_key] = idx
+            else:
+                add_passed(idx, reason)
+        return best.values()
+
+    def _cap_reason(picks, player_count, game_count):
+        if len(picks) >= max_picks:
+            return f"max picks reached (max_picks={max_picks})"
+        if player_count >= max_per_player:
+            return f"per-player cap reached (max_per_player={max_per_player})"
+        if game_count >= max_per_game:
+            return f"per-game cap reached (max_per_game={max_per_game})"
+        return None
 
     # ---- Tier 1: actionable (GO-LIVE + LIVE_BOOK_ODDS only) ----
     def _actionable_ev(row):
@@ -1136,24 +1085,11 @@ def assemble_nfl_prop_card(scored_slate, bankroll=100.0, max_picks=DEFAULT_PROP_
             continue
         actionable_eligible.append(idx)
 
-    actionable_best = {}
-    for idx in actionable_eligible:
-        row = rows[idx]
-        _, ev, _, _ = _actionable_ev(row)
-        group_key = (player_keys[idx], _clean_text(row.get("prop_type")) or "")
-        current = actionable_best.get(group_key)
-        if current is None:
-            actionable_best[group_key] = idx
-        else:
-            cur_ev = _actionable_ev(rows[current])[1]
-            if ev > cur_ev:
-                add_passed(current, "not the best-EV rung for player/prop across main + alt lines")
-                actionable_best[group_key] = idx
-            else:
-                add_passed(idx, "not the best-EV rung for player/prop across main + alt lines")
-
+    actionable_best = _best_per_group(
+        actionable_eligible, lambda row: _actionable_ev(row)[1],
+        "not the best-EV rung for player/prop across main + alt lines")
     actionable_candidates = sorted(
-        actionable_best.values(),
+        actionable_best,
         key=lambda i: (-(_actionable_ev(rows[i])[1] or float("-inf")), _clean_text(rows[i].get("player_name")) or ""),
     )
     actionable_picks = []
@@ -1169,14 +1105,9 @@ def assemble_nfl_prop_card(scored_slate, bankroll=100.0, max_picks=DEFAULT_PROP_
         row = rows[idx]
         pkey = player_keys[idx]
         gkey = _game_key(row)
-        if len(actionable_picks) >= max_picks:
-            add_passed(idx, f"max picks reached (max_picks={max_picks})")
-            continue
-        if per_player.get(pkey, 0) >= max_per_player:
-            add_passed(idx, f"per-player cap reached (max_per_player={max_per_player})")
-            continue
-        if per_game.get(gkey, 0) >= max_per_game:
-            add_passed(idx, f"per-game cap reached (max_per_game={max_per_game})")
+        capped = _cap_reason(actionable_picks, per_player.get(pkey, 0), per_game.get(gkey, 0))
+        if capped:
+            add_passed(idx, capped)
             continue
         side, ev, odds, prob = _actionable_ev(row)
         kelly = _num(row.get("kelly_stake_frac")) or 0.0
@@ -1210,24 +1141,11 @@ def assemble_nfl_prop_card(scored_slate, bankroll=100.0, max_picks=DEFAULT_PROP_
             continue
         lean_eligible.append(idx)
 
-    lean_best = {}
-    for idx in lean_eligible:
-        row = rows[idx]
-        ev = _raw_best(row)["ev"]
-        group_key = (player_keys[idx], _clean_text(row.get("prop_type")) or "")
-        current = lean_best.get(group_key)
-        if current is None:
-            lean_best[group_key] = idx
-        else:
-            cur_ev = _raw_best(rows[current])["ev"]
-            if ev > cur_ev:
-                add_passed(current, "not the best-priced rung for player/prop")
-                lean_best[group_key] = idx
-            else:
-                add_passed(idx, "not the best-priced rung for player/prop")
-
+    lean_best = _best_per_group(
+        lean_eligible, lambda row: _raw_best(row)["ev"],
+        "not the best-priced rung for player/prop")
     lean_candidates = sorted(
-        lean_best.values(),
+        lean_best,
         key=lambda i: (-(_raw_best(rows[i])["ev"] or float("-inf")), _clean_text(rows[i].get("player_name")) or ""),
     )
     priced_leans = []
@@ -1237,14 +1155,9 @@ def assemble_nfl_prop_card(scored_slate, bankroll=100.0, max_picks=DEFAULT_PROP_
         row = rows[idx]
         pkey = player_keys[idx]
         gkey = _game_key(row)
-        if len(priced_leans) >= max_picks:
-            add_passed(idx, f"max picks reached (max_picks={max_picks})")
-            continue
-        if per_player.get(pkey, 0) >= max_per_player:
-            add_passed(idx, f"per-player cap reached (max_per_player={max_per_player})")
-            continue
-        if per_game.get(gkey, 0) >= max_per_game:
-            add_passed(idx, f"per-game cap reached (max_per_game={max_per_game})")
+        capped = _cap_reason(priced_leans, per_player.get(pkey, 0), per_game.get(gkey, 0))
+        if capped:
+            add_passed(idx, capped)
             continue
         raw = _raw_best(row)
         if _clean(row.get("pricing_mode")) == "ESTIMATED_MAIN_ODDS" or _odds_estimated_value(row.get("odds_estimated")):
@@ -1269,24 +1182,11 @@ def assemble_nfl_prop_card(scored_slate, bankroll=100.0, max_picks=DEFAULT_PROP_
             continue
         fair_eligible.append(idx)
 
-    fair_best = {}
-    for idx in fair_eligible:
-        row = rows[idx]
-        dist = abs(_num(row.get("p_over")) - 0.50)
-        group_key = (player_keys[idx], _clean_text(row.get("prop_type")) or "")
-        current = fair_best.get(group_key)
-        if current is None:
-            fair_best[group_key] = idx
-        else:
-            cur_dist = abs(_num(rows[current].get("p_over")) - 0.50)
-            if dist < cur_dist:
-                add_passed(current, "not the sweet-spot milestone for player/prop (closest p_over to 0.50)")
-                fair_best[group_key] = idx
-            else:
-                add_passed(idx, "not the sweet-spot milestone for player/prop (closest p_over to 0.50)")
-
+    fair_best = _best_per_group(
+        fair_eligible, lambda row: -abs(_num(row.get("p_over")) - 0.50),
+        "not the sweet-spot milestone for player/prop (closest p_over to 0.50)")
     fair_candidates = sorted(
-        fair_best.values(),
+        fair_best,
         key=lambda i: (abs(_num(rows[i].get("p_over")) - 0.50), _clean_text(rows[i].get("player_name")) or ""),
     )
     fair_odds_shopping = []
@@ -1296,14 +1196,9 @@ def assemble_nfl_prop_card(scored_slate, bankroll=100.0, max_picks=DEFAULT_PROP_
         row = rows[idx]
         pkey = player_keys[idx]
         gkey = _game_key(row)
-        if len(fair_odds_shopping) >= max_picks:
-            add_passed(idx, f"max picks reached (max_picks={max_picks})")
-            continue
-        if per_player.get(pkey, 0) >= max_per_player:
-            add_passed(idx, f"per-player cap reached (max_per_player={max_per_player})")
-            continue
-        if per_game.get(gkey, 0) >= max_per_game:
-            add_passed(idx, f"per-game cap reached (max_per_game={max_per_game})")
+        capped = _cap_reason(fair_odds_shopping, per_player.get(pkey, 0), per_game.get(gkey, 0))
+        if capped:
+            add_passed(idx, capped)
             continue
         pick = _pick_dict(
             row, "over", _num(row.get("over_ev")), _num(row.get("fair_over_odds")),
@@ -1499,9 +1394,6 @@ def save_nfl_prop_card(card, path=NFL_PROP_CARD_PATH):
     return _atomic_write(path, card)
 
 
-# ---------------------------------------------------------------------------
-# Shared ledger logging
-# ---------------------------------------------------------------------------
 
 def _bet_id_for(row, side, line, is_alternate):
     # Keep the canonical game ID visible for prior-week settlement from SQLite.
@@ -1870,9 +1762,6 @@ def log_nfl_prop_bet(bet_entry, ledger_path=None, conn=None, sync_sqlite=True,
     return added
 
 
-# ---------------------------------------------------------------------------
-# Automated ESPN boxscore settlement
-# ---------------------------------------------------------------------------
 
 _PROP_TYPE_ALIASES = {
     "passing yards": "Passing Yards",
@@ -1922,13 +1811,8 @@ _PROP_PHRASES = sorted(_PROP_TYPE_ALIASES.items(), key=lambda kv: -len(kv[0]))
 
 def normalize_nfl_prop_type(raw):
     """Canonical NFL prop type for a raw/shorthand label, or None."""
-    if raw is None:
+    if _is_missing(raw):
         return None
-    try:
-        if pd.isna(raw):
-            return None
-    except (TypeError, ValueError):
-        pass
     text = str(raw).strip().lower().replace("_", " ").replace("-", " ")
     text = re.sub(r"[^a-z0-9 ]", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
@@ -2077,10 +1961,6 @@ def _parse_prop_bet_fields(bet):
                 if side is None:
                     side = "over"
                 break
-    if line is None and (selection or prediction) and "anytime" in f"{selection} {prediction}".lower():
-        line = 0.5
-        if side is None:
-            side = "over"
 
     raw = _clean_text(bet.get("prop_type"))
     team = _clean_text(bet.get("team_or_player")) or ""
@@ -2452,8 +2332,6 @@ def settle_nfl_user_bets(scores_df=None, boxscores_by_event=None, conn=None, nfl
                 continue
             if not graded_status:
                 continue
-            if profit is None:
-                profit = _profit_for_status(bet, graded_status)
             if _num(profit) is None:
                 continue
             updated = conn.execute(
@@ -2501,9 +2379,6 @@ def settle_nfl_user_bets(scores_df=None, boxscores_by_event=None, conn=None, nfl
     }
 
 
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="NFL weekly player-prop card and settlement")

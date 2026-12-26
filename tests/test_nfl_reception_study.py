@@ -170,7 +170,7 @@ class ForwardStudy(unittest.TestCase):
             out.attrs["model_hash"] = "c" * 64
             return out
         ctx = dict(game_meta_by_id={}, injuries_by_team={}, weather_by_game={})
-        with patch.object(clv_tracker, "_call_fetch_nfl_player_props", return_value=(frame, "espn")), \
+        with patch.object(clv_tracker, "fetch_nfl_player_props", return_value=(frame, "espn")), \
              patch("model.nfl.prop_card.build_prop_slate_context", return_value=ctx), \
              patch.object(clv_tracker, "predict_nfl_props", side_effect=score):
             result = clv_tracker.capture_nfl_odds_snapshot(

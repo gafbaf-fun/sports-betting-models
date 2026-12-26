@@ -103,22 +103,9 @@ NFL_MARKET_RESIDUAL_FEATURES = [
 ]
 
 
-def _dedupe(sequences):
-    out = []
-    seen = set()
-    for seq in sequences:
-        for name in seq:
-            if name not in seen:
-                seen.add(name)
-                out.append(name)
-    return out
-
-
-NFL_ALL_FEATURES = _dedupe([
-    NFL_SPREAD_FEATURES,
-    NFL_TOTAL_FEATURES,
-    NFL_MARKET_RESIDUAL_FEATURES,
-])
+NFL_ALL_FEATURES = list(dict.fromkeys(
+    NFL_SPREAD_FEATURES + NFL_TOTAL_FEATURES + NFL_MARKET_RESIDUAL_FEATURES
+))
 
 META_COLUMNS = [
     "game_id", "season", "week", "gameday", "game_type",
@@ -351,9 +338,6 @@ def _turnover_luck(history):
 
 
 def _qb_composite(pass_epa, cpoe, rush_epa):
-    pass_epa = 0.0 if pass_epa is None else float(pass_epa)
-    cpoe = 0.0 if cpoe is None else float(cpoe)
-    rush_epa = 0.0 if rush_epa is None else float(rush_epa)
     rush_bonus = QB_RUSH_COEF * _clip(rush_epa, -1.0, 1.5)
     return pass_epa + QB_CPOE_COEF * cpoe + rush_bonus
 
@@ -474,7 +458,6 @@ def _empty_srs():
         "net_rush": {}, "off_rush": {}, "def_rush": {},
         "net_pts": {}, "off_pts": {}, "def_pts": {},
         "mu_pts": POINTS_MU_PRIOR,
-        "mu_epa": 0.0,
     }
 
 
@@ -537,28 +520,20 @@ def _solve_nfl_ridge_srs(
             off_map, def_map, mu = _solve_offdef(od_obs[key], teams, ridge_lambda)
             if not np.isfinite(list(net_map.values())).all() or not np.isfinite(list(off_map.values())).all():
                 return _empty_srs()
-            prefix = {"epa": "epa", "pass": "pass", "rush": "rush", "pts": "pts"}[key]
-            out[f"net_{prefix}"] = net_map
-            out[f"off_{prefix}"] = off_map
-            out[f"def_{prefix}"] = def_map
+            out[f"net_{key}"] = net_map
+            out[f"off_{key}"] = off_map
+            out[f"def_{key}"] = def_map
             if key == "pts":
                 out["mu_pts"] = float(mu) if math.isfinite(mu) else POINTS_MU_PRIOR
-            elif key == "epa":
-                out["mu_epa"] = float(mu) if math.isfinite(mu) else 0.0
     except np.linalg.LinAlgError:
         return _empty_srs()
     return out
 
 
 def _rating(mapping, team):
-    if not mapping:
-        return 0.0
     return float(mapping.get(team, 0.0))
 
 
-# ---------------------------------------------------------------------------
-# Engine
-# ---------------------------------------------------------------------------
 class NFLFeatureEngine:
     """Stateful QB-adjusted Elo + Ridge SRS engine with train/serve parity.
 
@@ -570,7 +545,6 @@ class NFLFeatureEngine:
         self._reset()
 
     def _reset(self):
-        self.db_path = None
         self.elo = {}
         self.state_season = None
         self.qb_sum = {}
@@ -656,7 +630,6 @@ class NFLFeatureEngine:
         """
         self._reset()
         path = _resolve_db_path(db_path)
-        self.db_path = path
         tables = _load_tables(path)
         self._ingest(tables)
         self._replay(through_season=through_season, through_week=through_week, emit=False)
@@ -768,7 +741,7 @@ class NFLFeatureEngine:
             emit_games = []
             if emit:
                 for game in completed:
-                    if _emit_game(game, start_season, end_season, include_playoffs,
+                    if _emit_game(game, start_season, include_playoffs,
                                   min_prior_games, self.history):
                         emit_games.append(game)
             if emit_games:
@@ -844,31 +817,18 @@ class NFLFeatureEngine:
 
     def _team_rollups(self, team):
         hist = self.history.get(team, [])
-        early = _rolled((g["early_net"] for g in hist), ALPHA_ROLL, self._league("early_net"))
-        early_off = _rolled((g["early_off"] for g in hist), ALPHA_ROLL, self._league("early_off"))
-        success = _rolled((g["success"] for g in hist), ALPHA_ROLL, self._league("success"))
-        ewma4 = _rolled((g["net_epa"] for g in hist), ALPHA_EWMA4, self._league("net_epa"))
-        st_raw = _rolled((g["st"] for g in hist), ALPHA_ROLL, self._league("st"))
-        st_n = sum(1 for g in hist if g["st"] is not None)
-        st = st_raw * (st_n / (st_n + ST_PRIOR_GAMES))
-        plays = _rolled((g["plays"] for g in hist), ALPHA_ROLL, self._league("plays"))
-        pass_rate = _rolled((g["pass_rate"] for g in hist), ALPHA_ROLL, self._league("pass_rate"))
-        rz = _rolled((g["rz"] for g in hist), ALPHA_ROLL, self._league("rz"))
-        explosive = _rolled((g["explosive"] for g in hist), ALPHA_ROLL, self._league("explosive"))
-        return {
-            "early": early,
-            "early_off": early_off,
-            "success": success,
-            "ewma4": ewma4,
-            "st": st,
-            "plays": plays,
-            "pass_rate": pass_rate,
-            "rz": rz,
-            "explosive": explosive,
-            "turnover_luck": _turnover_luck(hist),
-            "pythag_luck": _pythag_luck(hist),
-            "games": len(hist),
+        roll = {
+            key: _rolled((g[key] for g in hist), ALPHA_ROLL, self._league(key))
+            for key in ("early_net", "early_off", "success", "st", "plays", "pass_rate", "rz", "explosive")
         }
+        roll["early"] = roll.pop("early_net")
+        roll["ewma4"] = _rolled((g["net_epa"] for g in hist), ALPHA_EWMA4, self._league("net_epa"))
+        st_n = sum(1 for g in hist if g["st"] is not None)
+        roll["st"] *= st_n / (st_n + ST_PRIOR_GAMES)
+        roll["turnover_luck"] = _turnover_luck(hist)
+        roll["pythag_luck"] = _pythag_luck(hist)
+        roll["games"] = len(hist)
+        return roll
 
     def _injury_points(self, team, season, week, override):
         if override is not None:
@@ -986,13 +946,7 @@ class NFLFeatureEngine:
             if not math.isfinite(value):
                 value = 0.0
             features[name] = value
-        diag = {
-            "home_elo": home_elo,
-            "away_elo": away_elo,
-            "qb_adj_elo_diff": features["qb_adj_elo_diff"],
-        }
-        diag.update(qb_diag)
-        return features, diag
+        return features, qb_diag
 
 
 def _qb_id(value):
@@ -1012,10 +966,8 @@ def _after_cutoff(season, week, through_season, through_week):
     return (int(season), int(week)) > (int(through_season), last_week)
 
 
-def _emit_game(game, start_season, end_season, include_playoffs, min_prior_games, history):
+def _emit_game(game, start_season, include_playoffs, min_prior_games, history):
     if game["season"] < int(start_season):
-        return False
-    if end_season is not None and game["season"] > int(end_season):
         return False
     if not include_playoffs and str(game.get("game_type") or "REG").upper() != "REG":
         return False
@@ -1132,18 +1084,8 @@ def _stat(stats, key, default):
 
 
 def _accumulate_league(sums, counts, rec):
-    mapping = {
-        "early_off": rec["early_off"],
-        "early_net": rec["early_net"],
-        "success": rec["success"],
-        "net_epa": rec["net_epa"],
-        "plays": rec["plays"],
-        "pass_rate": rec["pass_rate"],
-        "rz": rec["rz"],
-        "explosive": rec["explosive"],
-        "st": rec["st"],
-    }
-    for key, value in mapping.items():
+    for key in LEAGUE_PRIORS:
+        value = rec[key]
         if value is None or not math.isfinite(float(value)):
             continue
         sums[key] += float(value)
@@ -1156,10 +1098,8 @@ def _srs_row(game, home_stats, away_stats):
         "home": game["home_team"],
         "away": game["away_team"],
         "season": game["season"],
-        "week": game["week"],
         "abs_week": _week_index(game["season"], game["week"]),
         "neutral": neutral,
-        "game_id": game["game_id"],
         "home_epa": _stat(home_stats, "off_epa_per_play", 0.0) or 0.0,
         "away_epa": _stat(away_stats, "off_epa_per_play", 0.0) or 0.0,
         "home_pass": _stat(home_stats, "off_pass_epa", 0.0) or 0.0,
@@ -1209,16 +1149,9 @@ def _weather_features(game, home, neutral, combined_pass_rate):
     }
 
 
-def _rest_days(value):
-    parsed = _finite(value)
-    if parsed is None:
-        return REST_DEFAULT
-    return parsed
-
-
 def _situational_features(game, home, away, neutral):
-    home_rest = _rest_days(game.get("home_rest"))
-    away_rest = _rest_days(game.get("away_rest"))
+    home_rest = _finite(game.get("home_rest"), REST_DEFAULT)
+    away_rest = _finite(game.get("away_rest"), REST_DEFAULT)
     if neutral:
         travel = 0.0
         west_east = 0.0
@@ -1394,12 +1327,7 @@ def _meta_row(game, elo_map, features, diag):
         "under_odds": game.get("under_odds"),
         "home_moneyline": game.get("home_moneyline"),
         "away_moneyline": game.get("away_moneyline"),
-        "elo_expected_margin": diagnostics["elo_expected_margin"],
-        "elo_win_prob": diagnostics["elo_win_prob"],
-        "home_elo": diagnostics["home_elo"],
-        "away_elo": diagnostics["away_elo"],
-        "home_qb_name": game.get("home_qb_name"),
-        "away_qb_name": game.get("away_qb_name"),
+        **diagnostics,
     }
 
 
@@ -1462,7 +1390,6 @@ def build_nfl_training_dataset(
     """
     path = _resolve_db_path(db_path)
     engine = NFLFeatureEngine()
-    engine.db_path = path
     engine._ingest(_load_tables(path))
     return engine._replay(
         emit=True,

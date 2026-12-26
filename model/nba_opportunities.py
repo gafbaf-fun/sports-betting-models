@@ -20,12 +20,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import DATABASE_PATH, PROP_TO_STAT
 from model.utils import (
-    american_to_implied_prob,
     calculate_bet_profit,
     is_valid_minutes,
     normalize_player_name,
-    parse_minutes,
-    safe_float,
 )
 
 
@@ -112,12 +109,8 @@ EV_BUCKETS = (
 )
 
 
-def _resolve_db_path(db_path: str | None) -> str:
-    return db_path or DATABASE_PATH
-
-
 def _connect(db_path: str | None = None) -> sqlite3.Connection:
-    path = _resolve_db_path(db_path)
+    path = db_path or DATABASE_PATH
     dir_name = os.path.dirname(path)
     if dir_name:
         os.makedirs(dir_name, exist_ok=True)
@@ -496,30 +489,14 @@ def archive_slate(
     }
 
 
-def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
-    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-
-
 def _row_get(row: sqlite3.Row | dict[str, Any], key: str) -> Any:
     if isinstance(row, sqlite3.Row):
         return row[key] if key in row.keys() else None
     return row.get(key)
 
 
-def _coerce_float(value: Any) -> float | None:
-    if value is None or value == "":
-        return None
-    try:
-        num = float(value)
-    except (TypeError, ValueError):
-        return None
-    if math.isnan(num) or math.isinf(num):
-        return None
-    return num
-
-
 def _is_valid_american_odds(value: Any) -> bool:
-    odds = _coerce_float(value)
+    odds = _safe_float(value)
     if odds is None or odds == 0:
         return False
     # American odds are never between -99 and +99.
@@ -670,24 +647,6 @@ def _scores_final(game: dict[str, Any] | None) -> bool:
     return True
 
 
-def _winner_from_game(game: dict[str, Any]) -> str | None:
-    hs = game.get("home_score")
-    as_ = game.get("away_score")
-    if hs is not None and as_ is not None:
-        try:
-            hs_i, as_i = int(hs), int(as_)
-        except (TypeError, ValueError):
-            hs_i = as_i = None
-        if hs_i is not None and as_i is not None:
-            if hs_i > as_i:
-                return str(game.get("home_team") or "")
-            if as_i > hs_i:
-                return str(game.get("away_team") or "")
-            return None  # tie
-    winner = game.get("winner")
-    return str(winner) if winner else None
-
-
 def _norm_team(value: Any) -> str:
     if value is None:
         return ""
@@ -702,7 +661,7 @@ def _validate_team_bet_row(row: sqlite3.Row, game: dict[str, Any] | None) -> str
     if not _is_valid_american_odds(row["odds"]):
         return "invalid_odds"
     if bet_type == "spread":
-        line = _coerce_float(row["line"])
+        line = _safe_float(row["line"])
         if line is None:
             return "missing_line"
     if game is not None:
@@ -713,13 +672,23 @@ def _validate_team_bet_row(row: sqlite3.Row, game: dict[str, Any] | None) -> str
     return None
 
 
+def _pending(note, **extra):
+    return {
+        "actual_result": "PENDING",
+        "correct": None,
+        "profit_loss": None,
+        "grade_note": note,
+        **extra,
+    }
+
+
 def _grade_team_bet(row: sqlite3.Row, game: dict[str, Any] | None) -> dict[str, Any]:
     validation_error = _validate_team_bet_row(row, game)
     if validation_error:
-        return {"actual_result": "PENDING", "correct": None, "profit_loss": None, "grade_note": validation_error, "error": True}
+        return _pending(validation_error, error=True)
 
     if not _scores_final(game):
-        return {"actual_result": "PENDING", "correct": None, "profit_loss": None, "grade_note": "game_not_final"}
+        return _pending("game_not_final")
 
     assert game is not None
     team = _norm_team(row["team"])
@@ -727,7 +696,7 @@ def _grade_team_bet(row: sqlite3.Row, game: dict[str, Any] | None) -> dict[str, 
     away = _norm_team(game.get("away_team"))
     hs = int(game.get("home_score"))
     as_ = int(game.get("away_score"))
-    winner = _norm_team(_winner_from_game(game))
+    winner = home if hs > as_ else away if as_ > hs else ""
 
     if row["bet_type"] == "moneyline":
         if hs == as_:
@@ -739,15 +708,15 @@ def _grade_team_bet(row: sqlite3.Row, game: dict[str, Any] | None) -> dict[str, 
         actual_stat = 1.0 if team == winner else (0.5 if hs == as_ else 0.0)
         note = f"final {home} {hs}-{as_} {away}"
     elif row["bet_type"] == "spread":
-        line = _coerce_float(row["line"])
+        line = _safe_float(row["line"])
         if line is None:
-            return {"actual_result": "PENDING", "correct": None, "profit_loss": None, "grade_note": "missing_line", "error": True}
+            return _pending("missing_line", error=True)
         if team == home:
             margin = hs - as_
         elif team == away:
             margin = as_ - hs
         else:
-            return {"actual_result": "PENDING", "correct": None, "profit_loss": None, "grade_note": "team_not_in_game", "error": True}
+            return _pending("team_not_in_game", error=True)
         cover = margin + line
         if abs(cover) < 1e-9:
             result = "PUSH"
@@ -758,7 +727,7 @@ def _grade_team_bet(row: sqlite3.Row, game: dict[str, Any] | None) -> dict[str, 
         actual_stat = float(margin)
         note = f"margin={margin:g} line={line:g} cover={cover:g}"
     else:
-        return {"actual_result": "PENDING", "correct": None, "profit_loss": None, "grade_note": "unsupported_team_bet_type", "error": True}
+        return _pending("unsupported_team_bet_type", error=True)
 
     return _grade_result_fields(row, result, actual_stat=actual_stat, grade_note=note, game=game)
 
@@ -773,7 +742,7 @@ def _grade_result_fields(
     game: dict[str, Any] | None = None,
     error: bool = False,
 ) -> dict[str, Any]:
-    odds = _coerce_float(row["odds"])
+    odds = _safe_float(row["odds"])
     if result == "WIN":
         correct = 1
         profit = calculate_bet_profit(float(odds), won=True, stake=1.0) if odds is not None else None
@@ -799,10 +768,6 @@ def _grade_result_fields(
     }
 
 
-def _normalize_name(value: Any) -> str:
-    return normalize_player_name(value or "")
-
-
 def _names_loose_match(candidate: str, db_name: str) -> bool:
     """Conservative loose match: same last name, same first initial, first-name prefix."""
     if not candidate or not db_name:
@@ -816,24 +781,6 @@ def _names_loose_match(candidate: str, db_name: str) -> bool:
     if not c_parts[0] or not d_parts[0] or c_parts[0][0] != d_parts[0][0]:
         return False
     return c_parts[0] == d_parts[0] or c_parts[0].startswith(d_parts[0]) or d_parts[0].startswith(c_parts[0])
-
-
-def _fetch_player_stat_rows(
-    conn: sqlite3.Connection,
-    *,
-    game_id: str | None,
-) -> list[dict[str, Any]]:
-    """Fetch box-score rows for a specific game only.
-
-    Never falls back to same-date rows; unrelated games must not be used for
-    grading or DNP decisions.
-    """
-    if not game_id:
-        return []
-    return [dict(r) for r in conn.execute(
-        "SELECT * FROM player_game_stats WHERE game_id = ?",
-        (str(game_id),),
-    ).fetchall()]
 
 
 def _find_player_stat(
@@ -851,11 +798,15 @@ def _find_player_stat(
     if not game_id:
         return None, [], "missing_game_id"
 
-    stat_rows = _fetch_player_stat_rows(conn, game_id=game_id)
+    # Never use unrelated same-date games for grading or DNP decisions.
+    stat_rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM player_game_stats WHERE game_id = ?",
+        (str(game_id),),
+    ).fetchall()]
     if not stat_rows:
         return None, [], None
 
-    target = _normalize_name(row["player_name"])
+    target = normalize_player_name(row["player_name"])
     row_team = _norm_team(row["team"])
 
     def _team_ok(stat: dict[str, Any]) -> bool:
@@ -866,7 +817,7 @@ def _find_player_stat(
 
     exact_matches = [
         stat for stat in stat_rows
-        if target and _normalize_name(stat.get("player_name")) == target and _team_ok(stat)
+        if target and normalize_player_name(stat.get("player_name")) == target and _team_ok(stat)
     ]
     if len(exact_matches) == 1:
         return exact_matches[0], stat_rows, None
@@ -876,14 +827,14 @@ def _find_player_stat(
     # Exact match existed but conflicted with team identity.
     exact_any_team = [
         stat for stat in stat_rows
-        if target and _normalize_name(stat.get("player_name")) == target
+        if target and normalize_player_name(stat.get("player_name")) == target
     ]
     if exact_any_team:
         return None, stat_rows, "player_team_mismatch"
 
     loose_matches = [
         stat for stat in stat_rows
-        if _names_loose_match(target, _normalize_name(stat.get("player_name"))) and _team_ok(stat)
+        if _names_loose_match(target, normalize_player_name(stat.get("player_name"))) and _team_ok(stat)
     ]
     if len(loose_matches) == 1:
         return loose_matches[0], stat_rows, None
@@ -892,7 +843,7 @@ def _find_player_stat(
 
     loose_any_team = [
         stat for stat in stat_rows
-        if _names_loose_match(target, _normalize_name(stat.get("player_name")))
+        if _names_loose_match(target, normalize_player_name(stat.get("player_name")))
     ]
     if loose_any_team:
         return None, stat_rows, "player_team_mismatch"
@@ -915,39 +866,33 @@ def _grade_prop_bet(
         }
         stat_col = fallback.get(str(prop_type).strip().lower())
     if not stat_col:
-        return {
-            "actual_result": "PENDING",
-            "correct": None,
-            "profit_loss": None,
-            "grade_note": f"unsupported_prop_type:{prop_type}",
-            "error": True,
-        }
+        return _pending(f"unsupported_prop_type:{prop_type}", error=True)
 
     if not str(row["player_name"] or "").strip():
-        return {"actual_result": "PENDING", "correct": None, "profit_loss": None, "grade_note": "missing_player_name", "error": True}
+        return _pending("missing_player_name", error=True)
 
     pick_type = str(row["pick_type"] or "").lower()
     if pick_type not in ("over", "under"):
-        return {"actual_result": "PENDING", "correct": None, "profit_loss": None, "grade_note": f"unsupported_pick_type:{pick_type}", "error": True}
+        return _pending(f"unsupported_pick_type:{pick_type}", error=True)
 
-    line = _coerce_float(row["line"])
+    line = _safe_float(row["line"])
     if line is None:
-        return {"actual_result": "PENDING", "correct": None, "profit_loss": None, "grade_note": "missing_line", "error": True}
+        return _pending("missing_line", error=True)
 
     if not _is_valid_american_odds(row["odds"]):
-        return {"actual_result": "PENDING", "correct": None, "profit_loss": None, "grade_note": "invalid_odds", "error": True}
+        return _pending("invalid_odds", error=True)
 
     if not _scores_final(game):
-        return {"actual_result": "PENDING", "correct": None, "profit_loss": None, "grade_note": "game_not_final"}
+        return _pending("game_not_final")
 
     stat, game_stat_rows, match_note = _find_player_stat(conn, row, game)
 
     if stat is None:
         # A specific game's final box score is required before any grade or DNP.
         if not game_stat_rows:
-            return {"actual_result": "PENDING", "correct": None, "profit_loss": None, "grade_note": "boxscore_not_synced"}
+            return _pending("boxscore_not_synced")
         if match_note:
-            return {"actual_result": "PENDING", "correct": None, "profit_loss": None, "grade_note": match_note}
+            return _pending(match_note)
         # Game is final and we have specific-game box rows but no matching player.
         return _grade_result_fields(
             row, "DNP", actual_stat=None, actual_minutes=None,
@@ -976,22 +921,13 @@ def _grade_prop_bet(
         # Non-zero stats but minutes missing/unparsed - grade it.
 
     if actual_val is None:
-        return {"actual_result": "PENDING", "correct": None, "profit_loss": None, "grade_note": "missing_stat_value"}
+        return _pending("missing_stat_value")
 
-    if pick_type == "over":
-        if abs(actual_val - line) < 1e-9:
-            result = "PUSH"
-        elif actual_val > line:
-            result = "WIN"
-        else:
-            result = "LOSS"
-    else:  # under
-        if abs(actual_val - line) < 1e-9:
-            result = "PUSH"
-        elif actual_val < line:
-            result = "WIN"
-        else:
-            result = "LOSS"
+    if abs(actual_val - line) < 1e-9:
+        result = "PUSH"
+    else:
+        won = actual_val > line if pick_type == "over" else actual_val < line
+        result = "WIN" if won else "LOSS"
 
     note = f"actual_{stat_col}={actual_val:g} line={line:g} min={minutes_raw}"
     return _grade_result_fields(
@@ -1041,40 +977,15 @@ def settle_opportunities(db_path: str | None = None) -> dict[str, Any]:
             bet_type = (row["bet_type"] or "").lower()
             try:
                 if not has_games:
-                    graded = {
-                        "actual_result": "PENDING",
-                        "correct": None,
-                        "profit_loss": None,
-                        "grade_note": "missing_game_results_table",
-                    }
-                elif bet_type in ("moneyline", "spread"):
+                    graded = _pending("missing_game_results_table")
+                elif bet_type in ("moneyline", "spread", "player_prop"):
                     game, unresolved_note = _resolve_game_for_row(conn, row)
                     if game is None:
-                        graded = {
-                            "actual_result": "PENDING",
-                            "correct": None,
-                            "profit_loss": None,
-                            "grade_note": unresolved_note or "game_unmatched",
-                        }
-                    else:
+                        graded = _pending(unresolved_note or "game_unmatched")
+                    elif bet_type != "player_prop":
                         graded = _grade_team_bet(row, game)
-                elif bet_type == "player_prop":
-                    game, unresolved_note = _resolve_game_for_row(conn, row)
-                    if game is None:
-                        graded = {
-                            "actual_result": "PENDING",
-                            "correct": None,
-                            "profit_loss": None,
-                            "grade_note": unresolved_note or "game_unmatched",
-                        }
                     elif not has_stats:
-                        graded = {
-                            "actual_result": "PENDING",
-                            "correct": None,
-                            "profit_loss": None,
-                            "grade_note": "missing_stats_table",
-                            "graded_game_id": game.get("game_id"),
-                        }
+                        graded = _pending("missing_stats_table", graded_game_id=game.get("game_id"))
                     else:
                         graded = _grade_prop_bet(conn, row, game)
                 else:
@@ -1085,13 +996,7 @@ def settle_opportunities(db_path: str | None = None) -> dict[str, Any]:
                     )
                     continue
             except Exception as exc:
-                graded = {
-                    "actual_result": "PENDING",
-                    "correct": None,
-                    "profit_loss": None,
-                    "grade_note": f"grade_error:{type(exc).__name__}",
-                    "error": True,
-                }
+                graded = _pending(f"grade_error:{type(exc).__name__}", error=True)
 
             result = (graded.get("actual_result") or "PENDING").upper()
             if result == "PENDING":
@@ -1147,8 +1052,6 @@ def _bucket(value: float | None, buckets: tuple[tuple[float, float, str], ...]) 
         if lo <= value < hi:
             return label
     # edge for exact 1.0 or values above last hi
-    if value == buckets[-1][1]:
-        return buckets[-1][2]
     if value >= buckets[-1][0]:
         return buckets[-1][2]
     return None
@@ -1367,58 +1270,26 @@ def calibration_report(db_path: str | None = None, *, scope="all", market=None) 
     report: list[dict[str, Any]] = []
     report.append(_metric_row("overall", "all", rows))
 
-    # By candidate source (candidate vs out_player/reject) - useful context.
-    by_source: dict[str, list[dict[str, Any]]] = {}
-    for r in rows:
-        by_source.setdefault(str(r.get("candidate_source") or "unknown"), []).append(r)
-    for key in sorted(by_source):
-        report.append(_metric_row("candidate_source", key, by_source[key]))
+    def add(group_by, key_of, order=None):
+        groups = {}
+        for row in rows:
+            groups.setdefault(key_of(row), []).append(row)
+        for key in sorted(groups) if order is None else order:
+            if key in groups:
+                report.append(_metric_row(group_by, key, groups[key]))
 
-    # By market (bet_type).
-    by_market: dict[str, list[dict[str, Any]]] = {}
-    for r in rows:
-        by_market.setdefault(str(r.get("bet_type") or "unknown"), []).append(r)
-    for key in sorted(by_market):
-        report.append(_metric_row("market", key, by_market[key]))
+    def market_prop(row):
+        bet_type = str(row.get("bet_type") or "unknown")
+        prop = row.get("prop_type")
+        return f"{bet_type}:{prop}" if prop else bet_type
 
-    # By prop type. Include non-prop rows as 'N/A' so the dimension is explicit.
-    by_prop: dict[str, list[dict[str, Any]]] = {}
-    for r in rows:
-        prop = r.get("prop_type")
-        key = str(prop) if prop else "N/A"
-        by_prop.setdefault(key, []).append(r)
-    for key in sorted(by_prop):
-        report.append(_metric_row("prop_type", key, by_prop[key]))
-
-    # Market + prop combined (useful for "market/prop" ask).
-    by_market_prop: dict[str, list[dict[str, Any]]] = {}
-    for r in rows:
-        market = str(r.get("bet_type") or "unknown")
-        prop = r.get("prop_type")
-        key = f"{market}:{prop}" if prop else market
-        by_market_prop.setdefault(key, []).append(r)
-    for key in sorted(by_market_prop):
-        report.append(_metric_row("market_prop", key, by_market_prop[key]))
-
-    # By probability bucket.
-    by_prob: dict[str, list[dict[str, Any]]] = {}
-    for r in rows:
-        bucket = _bucket(_safe_float(r.get("model_prob")), PROB_BUCKETS) or "unknown"
-        by_prob.setdefault(bucket, []).append(r)
-    # preserve bucket order
-    prob_order = [label for *_rest, label in PROB_BUCKETS] + ["unknown"]
-    for key in prob_order:
-        if key in by_prob:
-            report.append(_metric_row("prob_bucket", key, by_prob[key]))
-
-    # By EV bucket.
-    by_ev: dict[str, list[dict[str, Any]]] = {}
-    for r in rows:
-        bucket = _bucket(_safe_float(r.get("ev")), EV_BUCKETS) or "unknown"
-        by_ev.setdefault(bucket, []).append(r)
-    ev_order = [label for *_rest, label in EV_BUCKETS] + ["unknown"]
-    for key in ev_order:
-        if key in by_ev:
-            report.append(_metric_row("ev_bucket", key, by_ev[key]))
+    add("candidate_source", lambda r: str(r.get("candidate_source") or "unknown"))
+    add("market", lambda r: str(r.get("bet_type") or "unknown"))
+    add("prop_type", lambda r: str(r.get("prop_type") or "N/A"))
+    add("market_prop", market_prop)
+    for group_by, field, buckets in (("prob_bucket", "model_prob", PROB_BUCKETS),
+                                     ("ev_bucket", "ev", EV_BUCKETS)):
+        add(group_by, lambda r: _bucket(_safe_float(r.get(field)), buckets) or "unknown",
+            [label for *_rest, label in buckets] + ["unknown"])
 
     return report

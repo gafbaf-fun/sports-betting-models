@@ -4,37 +4,27 @@ import os
 import tempfile
 import unittest
 from contextlib import ExitStack, redirect_stdout
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
+import pandas as pd
+
+import main
 import model.train_models as tm
-
-
-def _load_app_main():
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location(
-        "bettingapp_main_retrain_gate_fixes_test", os.path.join(root, "main.py")
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 class TestShouldRetrainRespectsLatestEvaluation(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.app = _load_app_main()
+        cls.app = main
 
     def _write_eval(self, path, payload):
-        from datetime import datetime, timezone, timedelta
         if isinstance(payload, dict):
             payload.setdefault("evaluated_at", (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat())
         with open(path, "w") as f:
             json.dump(payload, f)
 
     def test_evaluation_resets_game_count_and_expires_after_one_week(self):
-        from datetime import datetime, timedelta, timezone
         now = datetime.now(timezone.utc)
         for age in (1, 8):
             evaluated = now - timedelta(days=age)
@@ -52,16 +42,12 @@ class TestShouldRetrainRespectsLatestEvaluation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             eval_path = os.path.join(tmp, "latest_evaluation.json")
             self._write_eval(eval_path, {"decision": "rejected", "reasons": ["team_winner_brier"]})
+            old = datetime.now() - timedelta(days=10)
             with mock.patch.object(self.app, "_live_latest_evaluation_path", return_value=eval_path), \
-                    mock.patch.object(self.app, "get_last_training_date", return_value=mock.Mock()), \
+                    mock.patch.object(self.app, "get_last_training_date", return_value=old), \
                     mock.patch.object(self.app, "get_completed_games_since", return_value=0), \
                     mock.patch.object(self.app, "RETRAIN_FREQUENCY_DAYS", 7):
-                # last_trained is "recent enough"? no - we need the weekly trigger to fire.
-                # make last_trained old so weekly would trigger
-                from datetime import datetime, timedelta
-                old = datetime.now() - timedelta(days=10)
-                with mock.patch.object(self.app, "get_last_training_date", return_value=old):
-                    self.assertFalse(self.app.should_retrain())
+                self.assertFalse(self.app.should_retrain())
 
     def test_insufficient_data_latest_completed_evaluation_blocks_never_trained_repeat(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -75,7 +61,6 @@ class TestShouldRetrainRespectsLatestEvaluation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             eval_path = os.path.join(tmp, "latest_evaluation.json")
             self._write_eval(eval_path, {"decision": "error", "technical_error": "boom"})
-            from datetime import datetime, timedelta
             old = datetime.now() - timedelta(days=10)
             with mock.patch.object(self.app, "_live_latest_evaluation_path", return_value=eval_path), \
                     mock.patch.object(self.app, "get_last_training_date", return_value=old), \
@@ -106,7 +91,6 @@ class TestShouldRetrainRespectsLatestEvaluation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             eval_path = os.path.join(tmp, "latest_evaluation.json")
             self._write_eval(eval_path, {"decision": "rejected"})
-            from datetime import datetime, timedelta
             old = datetime.now() - timedelta(days=1)
             with mock.patch.object(self.app, "_live_latest_evaluation_path", return_value=eval_path), \
                     mock.patch.object(self.app, "get_last_training_date", return_value=old), \
@@ -131,7 +115,6 @@ class TestGateCliPromotionHistoryAndExitCodes(unittest.TestCase):
             import joblib
             joblib.dump({"cv_accuracy": 0.61, "feature_importance": []}, os.path.join(models_dir, "team_model_metadata.pkl"))
             joblib.dump({"minutes_cv_mae": 1.0}, os.path.join(models_dir, "player_model_metadata.pkl"))
-            import pandas as pd
             games = pd.DataFrame({"game_date": ["2026-01-01", "2026-01-02"]})
 
             with ExitStack() as stack:
@@ -152,45 +135,28 @@ class TestGateCliPromotionHistoryAndExitCodes(unittest.TestCase):
         self.assertEqual(kwargs["model_type"], "date_aligned_team_ensemble")
         self.assertIn("promote", kwargs["notes"])
 
-    def test_publish_failed_exits_nonzero(self):
-        gate_result = {"decision": "publish_failed", "published": False, "reasons": ["staging invalid"]}
-        with tempfile.TemporaryDirectory() as tmp:
-            models_dir = os.path.join(tmp, "models")
-            os.makedirs(models_dir)
-            with ExitStack() as stack:
-                stack.enter_context(mock.patch.object(tm, "MODELS_DIR", models_dir))
-                import pandas as pd
-                games = pd.DataFrame({"game_date": ["2026-01-01"]})
-                stack.enter_context(mock.patch.object(tm, "_run_espn_sync"))
-                stack.enter_context(mock.patch.object(tm, "load_clean_game_results", return_value=games))
-                stack.enter_context(mock.patch.object(tm, "load_clean_player_box_scores", return_value=pd.DataFrame()))
-                stack.enter_context(mock.patch.object(tm, "parse_incumbent_trained_at", return_value=None))
-                stack.enter_context(mock.patch.object(tm, "run_nba_promotion_gate", return_value=gate_result))
-                stack.enter_context(mock.patch.object(tm, "save_model_training_record"))
-                out = io.StringIO()
-                with redirect_stdout(out):
-                    code = tm.main(["--gate"])
-        self.assertNotEqual(code, 0)
-
-    def test_gate_error_exits_nonzero(self):
-        gate_result = {"decision": "error", "technical_error": "boom", "reasons": ["boom"]}
-        with tempfile.TemporaryDirectory() as tmp:
-            models_dir = os.path.join(tmp, "models")
-            os.makedirs(models_dir)
-            with ExitStack() as stack:
-                stack.enter_context(mock.patch.object(tm, "MODELS_DIR", models_dir))
-                import pandas as pd
-                games = pd.DataFrame({"game_date": ["2026-01-01"]})
-                stack.enter_context(mock.patch.object(tm, "_run_espn_sync"))
-                stack.enter_context(mock.patch.object(tm, "load_clean_game_results", return_value=games))
-                stack.enter_context(mock.patch.object(tm, "load_clean_player_box_scores", return_value=pd.DataFrame()))
-                stack.enter_context(mock.patch.object(tm, "parse_incumbent_trained_at", return_value=None))
-                stack.enter_context(mock.patch.object(tm, "run_nba_promotion_gate", return_value=gate_result))
-                stack.enter_context(mock.patch.object(tm, "save_model_training_record"))
-                out = io.StringIO()
-                with redirect_stdout(out):
-                    code = tm.main(["--gate"])
-        self.assertNotEqual(code, 0)
+    def test_failed_gate_exits_nonzero(self):
+        for gate_result in (
+            {"decision": "publish_failed", "published": False, "reasons": ["staging invalid"]},
+            {"decision": "error", "technical_error": "boom", "reasons": ["boom"]},
+        ):
+            with self.subTest(decision=gate_result["decision"]):
+                with tempfile.TemporaryDirectory() as tmp:
+                    models_dir = os.path.join(tmp, "models")
+                    os.makedirs(models_dir)
+                    with ExitStack() as stack:
+                        stack.enter_context(mock.patch.object(tm, "MODELS_DIR", models_dir))
+                        games = pd.DataFrame({"game_date": ["2026-01-01"]})
+                        stack.enter_context(mock.patch.object(tm, "_run_espn_sync"))
+                        stack.enter_context(mock.patch.object(tm, "load_clean_game_results", return_value=games))
+                        stack.enter_context(mock.patch.object(tm, "load_clean_player_box_scores", return_value=pd.DataFrame()))
+                        stack.enter_context(mock.patch.object(tm, "parse_incumbent_trained_at", return_value=None))
+                        stack.enter_context(mock.patch.object(tm, "run_nba_promotion_gate", return_value=gate_result))
+                        stack.enter_context(mock.patch.object(tm, "save_model_training_record"))
+                        out = io.StringIO()
+                        with redirect_stdout(out):
+                            code = tm.main(["--gate"])
+                self.assertNotEqual(code, 0)
 
 
 class TestCliFlagValidation(unittest.TestCase):

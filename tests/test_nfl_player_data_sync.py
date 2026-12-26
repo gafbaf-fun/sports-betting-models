@@ -401,7 +401,6 @@ class TestCacheTargetsAndPlayersOnly(unittest.TestCase):
             summary = data_sync.sync_all(
                 seasons=[2026], offline=True, players_only=True,
                 cache_dir=cache, db_path=db_path)
-            self.assertGreater(summary["player_week_upserted"], 0)
             self.assertEqual(summary["player_week_upserted"], 5)
             for table in ("nfl_games", "nfl_team_week_stats", "nfl_qb_week_stats", "nfl_injuries"):
                 self.assertEqual(_count(db_path, table), 0, table)

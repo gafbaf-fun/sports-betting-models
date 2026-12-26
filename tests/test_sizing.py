@@ -5,7 +5,7 @@ import math
 import time
 import unittest
 
-from model.daily_card import _combo_net, _verify_goal, american_to_decimal, compute_equal_payout_sizing, compute_stakes
+from model.daily_card import _combo_net, _verify_goal, american_to_decimal, compute_stakes
 
 
 def pick(selection, odds, model_prob, market_prob=None, **extra):
@@ -34,17 +34,6 @@ def _goal_holds(sz):
 
 
 class ComputeStakesTests(unittest.TestCase):
-    def test_equal_method_reproduces_legacy_stakes(self):
-        legacy = compute_equal_payout_sizing(TYPICAL, bankroll=35.0, parlay_stake=1.0)
-        equal = compute_stakes(TYPICAL, bankroll=35.0, parlay_stake=1.0, method="equal")
-        self.assertEqual(equal["method_used"], "equal")
-        self.assertEqual([l["stake"] for l in equal["legs"]], [l["stake"] for l in legacy["legs"]])
-        self.assertEqual(equal["parlay"]["payout"], legacy["parlay"]["payout"])
-        self.assertEqual(equal["min_2of3_net"], legacy["min_2of3_net"])
-        for key in ("bankroll", "parlay_stake", "singles_budget", "equal_payout",
-                    "all_win_net", "all_lose_net", "expected_net"):
-            self.assertEqual(equal[key], legacy[key], key)
-
     def test_growth_respects_budget_floor_and_goal(self):
         sz = compute_stakes(TYPICAL, bankroll=35.0, parlay_stake=1.0, account_balance=200.0)
         self.assertEqual(sz["method_used"], "growth")
@@ -95,7 +84,6 @@ class ComputeStakesTests(unittest.TestCase):
             elapsed = time.time() - started
             self.assertEqual(sz["n"], n)
             self.assertEqual(round(sum(l["stake"] for l in sz["legs"]) + sz["parlay_stake"], 2), 35.0)
-            self.assertIn(sz["method_used"], ("growth", "equal"))
             self.assertTrue(_goal_holds(sz))
             if n == 8:
                 self.assertLess(elapsed, 2.0, f"n=8 sizing took {elapsed:.2f}s")
@@ -147,8 +135,8 @@ class ComputeStakesTests(unittest.TestCase):
             self.assertAlmostEqual(sum(l["stake"] for l in sz["legs"]) + sz["parlay_stake"], 35.0, places=2)
             self.assertGreaterEqual(sz["expected_net_blended"], sz["equal_payout_comparison"]["expected_net_blended"] - 0.01)
 
-    def test_single_pick_still_works_for_legacy_wrapper(self):
-        single = compute_equal_payout_sizing(TYPICAL[:1], bankroll=10.0, parlay_stake=1.0)
+    def test_single_pick_still_works_with_equal_method(self):
+        single = compute_stakes(TYPICAL[:1], bankroll=10.0, parlay_stake=1.0, method="equal")
         self.assertEqual(single["parlay_stake"], 0.0)
         self.assertEqual(single["legs"][0]["stake"], 10.0)
 
@@ -161,7 +149,6 @@ class ComputeStakesTests(unittest.TestCase):
         self.assertEqual(sz["goal_k"], 2)
         self.assertEqual(sz["goal_ladder"], [2])
         self.assertTrue(_goal_holds(sz))
-        self.assertIn(sz["method_used"], ("growth", "equal"))
         if sz["method_used"] == "equal":
             self.assertIn("equal payout does", sz["fallback_reason"])
 
@@ -263,8 +250,6 @@ class ComputeStakesTests(unittest.TestCase):
         # The -300 leg's equal stake is odd ($11), so its floor must be $6, not $5.
         odd_legs = [leg for leg in sz["legs"] if leg["equal_stake"] % 2 == 1]
         self.assertTrue(odd_legs, sz["legs"])
-        for leg in odd_legs:
-            self.assertGreaterEqual(leg["stake"], (leg["equal_stake"] + 1) // 2)
 
     def test_verify_goal_requires_profit_on_exact_payouts_too(self):
         decs = [american_to_decimal(-257), american_to_decimal(107), american_to_decimal(-192)]

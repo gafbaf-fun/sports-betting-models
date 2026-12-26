@@ -104,7 +104,7 @@ class TestLiveCapture(unittest.TestCase):
                  "min_profitable_over_odds":-105.0,"min_profitable_under_odds":120.0,"over_price":-110,"under_price":-110,
                  "odds_estimated":0,"passing_yards_ewma8":245.123456}])
             with patch("model.nfl.clv_tracker.score_nfl_slate", return_value=self._scored()), \
-                 patch.object(clv_tracker, "_call_fetch_nfl_player_props", return_value=(self._props_df(),)), \
+                 patch.object(clv_tracker, "fetch_nfl_player_props", return_value=(self._props_df(),)), \
                  patch("model.nfl.prop_card.fetch_espn_nfl_weather", return_value={}), \
                  patch("model.nfl.prop_card.fetch_espn_nfl_injuries", return_value={}), \
                  patch("model.nfl.clv_tracker.predict_nfl_props", return_value=scored_props) as pp:
@@ -130,7 +130,7 @@ class TestLiveCapture(unittest.TestCase):
             db = os.path.join(tmp,"n.db")
             err = io.StringIO()
             with patch("model.nfl.clv_tracker.score_nfl_slate", return_value=self._scored()), \
-                 patch.object(clv_tracker, "_call_fetch_nfl_player_props", return_value=self._props_df()), \
+                 patch.object(clv_tracker, "fetch_nfl_player_props", return_value=self._props_df()), \
                  patch("model.nfl.prop_card.fetch_espn_nfl_weather", return_value={}), \
                  patch("model.nfl.prop_card.fetch_espn_nfl_injuries", return_value={}), \
                  patch("model.nfl.clv_tracker.predict_nfl_props", side_effect=RuntimeError("prop boom")), \
@@ -237,7 +237,6 @@ class TestGrading(unittest.TestCase):
 
 class TestBackfillReplaceAndCLI(unittest.TestCase):
     def test_backfill_replace_never_deletes_live(self):
-        import model.nfl.accuracy as acc
         with tempfile.TemporaryDirectory() as tmp:
             db=os.path.join(tmp,"n.db"); _game(db)
             _pred(db, source="live")
@@ -248,7 +247,7 @@ class TestBackfillReplaceAndCLI(unittest.TestCase):
                          "signal_a_home_prob": 0.6, "signal_b_home_prob": 0.55, "consensus_home_prob": 0.57,
                          "model_version": "walkforward_v1", "features": {"elo_diff": 1.0},
                          "market_spread": -3.0, "market_total": 44.5, "market_home_prob": 0.6, "source": "backtest"}]
-            with patch.object(acc, "_backfill_team_rows", side_effect=fake_rows):
+            with patch.object(acc_module, "_backfill_team_rows", side_effect=fake_rows):
                 counts = backfill_backtest_predictions(db, seasons=[2026], kinds=("team",))
             self.assertEqual(counts["team"], 1)
             preds = load_predictions(db_path=db)
@@ -274,7 +273,8 @@ class TestBackfillReplaceAndCLI(unittest.TestCase):
 
 import numpy as np
 import model.nfl.accuracy as acc_module
-from model.nfl.accuracy import _bh_qvalues, _prop_residual_factor
+from model.nfl.accuracy import (_bh_qvalues, _grouped_typical_stats, _notable_features, _prop_residual_factor,
+    _sanitize_for_json, load_accuracy_summary, save_accuracy_summary)
 
 def _set_created(db, row_id, ts):
     conn = sqlite3.connect(db); conn.execute("UPDATE nfl_predictions SET created_at=? WHERE id=?", (ts, row_id)); conn.commit(); conn.close()
@@ -455,7 +455,6 @@ class TestReviewFixes(unittest.TestCase):
             "home_moneyline": [-150.0]*(ntr+nte), "away_moneyline": [130.0]*(ntr+nte)})
         x_df = pd.DataFrame({"f1": np.arange(ntr+nte, dtype=float)})
         y = np.zeros(ntr+nte)
-        # altering 2024 outcomes (y arrays) must not change trainer fit inputs; fit sees only train rows
         with patch.object(fs, "build_nfl_training_dataset", return_value=(x_df, y, y.copy(), y.copy(), meta)), \
              patch.object(mt, "NFLSignalATrainer", FakeA), patch.object(mm, "NFLSignalBTrainer", FakeB):
             rows = acc_module._backfill_team_rows("unused.db", seasons=[2024])
@@ -505,7 +504,6 @@ class TestReviewFixes(unittest.TestCase):
 
 class TestSaveLoadSummary(unittest.TestCase):
     def test_round_trip_atomic_and_corrupt(self):
-        from model.nfl.accuracy import load_accuracy_summary, save_accuracy_summary
         with tempfile.TemporaryDirectory() as tmp:
             db = os.path.join(tmp, "n.db"); _game(db); _pred(db)
             out = os.path.join(tmp, "nested", "summary.json")
@@ -528,8 +526,6 @@ class TestSaveLoadSummary(unittest.TestCase):
             self.assertEqual(os.listdir(os.path.dirname(out)), ["summary.json"])
 
     def test_missing_db_raises_and_empty_overwrite_refused(self):
-        import sqlite3
-        from model.nfl.accuracy import save_accuracy_summary
         with tempfile.TemporaryDirectory() as tmp:
             out = os.path.join(tmp, "s.json")
             with self.assertRaises(FileNotFoundError):
@@ -548,8 +544,6 @@ class TestSaveLoadSummary(unittest.TestCase):
                 self.assertEqual(fh.read(), before)
 
     def test_strict_json_sanitize(self):
-        import math
-        from model.nfl.accuracy import _sanitize_for_json
         cleaned = _sanitize_for_json({"a": float("nan"), "b": [float("inf"), -float("inf"), 1.5], "c": {"d": float("nan")}})
         self.assertEqual(cleaned, {"a": None, "b": [None, None, 1.5], "c": {"d": None}})
         json.dumps(cleaned, allow_nan=False)
@@ -578,7 +572,6 @@ class TestSaveLoadSummary(unittest.TestCase):
         self.assertAlmostEqual(top["typical"], 9.5)
 
     def test_prop_typical_stats_grouped_by_type_and_position(self):
-        from model.nfl.accuracy import _grouped_typical_stats, _notable_features
         rows = []
         for i in range(40):
             rows.append({"prop_type": "Receiving Yards", "position": "WR",
@@ -605,7 +598,6 @@ class TestSaveLoadSummary(unittest.TestCase):
                 code = accuracy_main(["--db-path", db, "--save", "--out", out])
             self.assertEqual(code, 0)
             self.assertTrue(os.path.exists(out))
-            from model.nfl.accuracy import load_accuracy_summary
             self.assertEqual(load_accuracy_summary(out)["sources"]["live"]["n_team_games"], 1)
 
 

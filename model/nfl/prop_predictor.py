@@ -34,8 +34,8 @@ if _ROOT not in sys.path:
 
 import config  # noqa: E402
 from model.nfl.key_numbers import american_to_decimal, american_to_implied  # noqa: E402
+from model.nfl.prop_feature_store import PROP_ELIGIBILITY_COLUMNS, _norm_team  # noqa: E402
 
-_EPS = 1e-9
 MIN_EV_DEFAULT = 0.04
 
 _DISTRIBUTION_ALIASES = {
@@ -543,12 +543,7 @@ def _apply_platt(calibrator, probs):
     if calibrator is None:
         return clipped
     logits = np.log(clipped / (1.0 - clipped)).reshape(-1, 1)
-    out = np.asarray(calibrator.predict_proba(logits), dtype=float)
-    classes = [int(c) if float(c) in (0.0, 1.0) else c for c in list(calibrator.classes_)]
-    if 1 in classes:
-        return out[:, classes.index(1)]
-    fill = 1.0 if classes and classes[0] == 1 else 0.0
-    return np.full(len(probs), fill, dtype=float)
+    return _model_proba(calibrator, logits)
 
 
 def _model_predict(model, x):
@@ -560,8 +555,7 @@ def _model_proba(model, x):
     classes = [int(c) if float(c) in (0.0, 1.0) else c for c in list(model.classes_)]
     if 1 in classes:
         return proba[:, classes.index(1)]
-    fill = 1.0 if classes and classes[0] == 1 else 0.0
-    return np.full(len(x), fill, dtype=float)
+    return np.zeros(len(x), dtype=float)
 
 
 def _bucket_value(mapping, position_bucket):
@@ -772,29 +766,13 @@ def _norm_team_simple(value):
     if not _has_id(value):
         return None
     text = str(value).strip().upper()
-    # Reuse canonical NFL normalization when available (lazy, no cycle at import).
-    try:
-        from model.nfl.prop_feature_store import _norm_team as _canon_norm_team
-
-        return _canon_norm_team(text)
-    except Exception:
-        return text
-
-
-_ELIG_BY_PROP = {
-    "Passing Yards": "elig_passing",
-    "Passing TDs": "elig_passing",
-    "Rushing Yards": "elig_rushing",
-    "Receiving Yards": "elig_receiving",
-    "Receptions": "elig_receiving",
-    "Anytime TD": "elig_anytime_td",
-}
+    return _norm_team(text)
 
 
 def _in_training_population_row(rec):
     """population_mask-equivalent boolean for one featurized row dict."""
     prop_type = str(rec.get("prop_type") or "")
-    elig_col = _ELIG_BY_PROP.get(prop_type)
+    elig_col = PROP_ELIGIBILITY_COLUMNS.get(prop_type)
     if elig_col is not None and elig_col in rec:
         elig_val = _finite_float(rec.get(elig_col))
         mask = bool(elig_val is not None and elig_val == 1.0)
@@ -953,6 +931,16 @@ def predict_nfl_props(props_df, game_meta_by_id=None, injuries_by_team=None,
         "kelly_stake_frac": [], "pricing_mode": [], "model_status": [],
     }
     nan = float("nan")
+
+    def _append_unavailable():
+        for key in added:
+            if key == "kelly_stake_frac":
+                added[key].append(0.0)
+            elif key in ("best_side", "pricing_mode", "model_status"):
+                added[key].append(None if key != "model_status" else "UNAVAILABLE")
+            else:
+                added[key].append(nan)
+
     in_training_population_list = []
     prior_games_list = []
     reception_specs = []
@@ -968,13 +956,7 @@ def predict_nfl_props(props_df, game_meta_by_id=None, injuries_by_team=None,
         prior_games_list.append(_prior)
         bundle = predictor.bundles.get(prop_type) if predictor is not None else None
         if bundle is None:
-            for key in added:
-                if key == "kelly_stake_frac":
-                    added[key].append(0.0)
-                elif key in ("best_side", "pricing_mode", "model_status"):
-                    added[key].append(None if key != "model_status" else "UNAVAILABLE")
-                else:
-                    added[key].append(nan)
+            _append_unavailable()
             continue
         bucket = rec.get("position_bucket") or rec.get("position")
         try:
@@ -984,13 +966,7 @@ def predict_nfl_props(props_df, game_meta_by_id=None, injuries_by_team=None,
         except Exception:
             spec = None
         if spec is None:
-            for key in added:
-                if key == "kelly_stake_frac":
-                    added[key].append(0.0)
-                elif key in ("best_side", "pricing_mode", "model_status"):
-                    added[key].append(None if key != "model_status" else "UNAVAILABLE")
-                else:
-                    added[key].append(nan)
+            _append_unavailable()
             continue
         line = _finite_float(rec.get("line"))
         priced = price_prop_line(
@@ -1001,13 +977,7 @@ def predict_nfl_props(props_df, game_meta_by_id=None, injuries_by_team=None,
             odds_estimated=_truthy(rec.get("odds_estimated")),
         ) if line is not None else None
         if priced is None:
-            for key in added:
-                if key == "kelly_stake_frac":
-                    added[key].append(0.0)
-                elif key in ("best_side", "pricing_mode", "model_status"):
-                    added[key].append(None if key != "model_status" else "UNAVAILABLE")
-                else:
-                    added[key].append(nan)
+            _append_unavailable()
             continue
         status = verdicts.get(prop_type) or "LOADED (no backtest summary)"
         added["proj_mean"].append(priced["proj_mean"] if priced["proj_mean"] is not None else nan)

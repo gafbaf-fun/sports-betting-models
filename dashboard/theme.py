@@ -334,10 +334,6 @@ def hero_html(kicker, title, meta_html=""):
     )
 
 
-def hero(kicker, title, meta_html=""):
-    html_block(hero_html(kicker, title, meta_html))
-
-
 def section(title, sub=None):
     html_block(
         f'<div class="gd-section">{esc(title)}</div>'

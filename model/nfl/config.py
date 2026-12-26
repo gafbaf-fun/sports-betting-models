@@ -224,14 +224,6 @@ def is_divisional_matchup(team_a, team_b):
     return NFL_DIVISIONS[a] == NFL_DIVISIONS[b]
 
 
-def is_conference_matchup(team_a, team_b):
-    """True if both teams play in the same conference."""
-    a, b = normalize_nfl_team_abbrev(team_a), normalize_nfl_team_abbrev(team_b)
-    if a is None or b is None or a == b:
-        return False
-    return NFL_DIVISIONS[a][0] == NFL_DIVISIONS[b][0]
-
-
 # ---------------------------------------------------------------------------
 # Positional injury importance (non-QB; QBs are modeled explicitly via EPA)
 # ---------------------------------------------------------------------------

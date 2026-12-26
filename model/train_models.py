@@ -11,7 +11,7 @@ Usage:
     python3 model/train_models.py --cached --espn          # ESPN sync, then train
 """
 import argparse
-from datetime import datetime, timedelta
+from datetime import datetime
 import os
 import shutil
 import sys
@@ -26,7 +26,7 @@ from model.model_trainer import PlayerPropModelTrainer, TeamBetModelTrainer
 from model.espn_sync import DEFAULT_ESPN_SEASON, sync_espn_season
 from model.nba_publish import promotion_lock
 from model.nba_promotion_gate import (
-    _record_data_max_date, _max_game_date_str,
+    _load_meta, _record_data_max_date, _max_game_date_str,
     nba_common_model_files,
     parse_incumbent_trained_at,
     publish_nba_models,
@@ -155,19 +155,6 @@ def _has_nba_incumbent(models_dir):
     return any(os.path.exists(os.path.join(models_dir, name)) for name in names)
 
 
-def _load_model_metadata(models_dir, filename):
-    """Load a joblib metadata dict from ``models_dir`` ({} on any failure)."""
-    if not models_dir:
-        return {}
-    try:
-        import joblib
-
-        obj = joblib.load(os.path.join(models_dir, filename))
-    except Exception:
-        return {}
-    return obj if isinstance(obj, dict) else {}
-
-
 def _numeric(value):
     try:
         return float(value)
@@ -180,18 +167,16 @@ def _fmt_metric(value, digits=4):
     return "N/A" if num is None else f"{num:.{digits}f}"
 
 
+def _team_cv_text(cv, skip_missing=False):
+    fields = (("Accuracy", "cv_accuracy", 3), ("Brier", "cv_brier", 4),
+              ("LogLoss", "cv_log_loss", 4), ("ECE", "cv_ece", 4),
+              ("MarginRMSE", "cv_margin_rmse", 2), ("MarginMAE", "cv_margin_mae", 2))
+    return " | ".join(f"{label}={_fmt_metric(cv.get(key), digits)}" for label, key, digits in fields
+                      if not skip_missing or cv.get(key) is not None)
+
+
 def _games_date_range(games_df):
-    if games_df is None:
-        return None, None
-    try:
-        if games_df.empty or "game_date" not in games_df.columns:
-            return None, None
-        return (
-            str(games_df["game_date"].min())[:10],
-            str(games_df["game_date"].max())[:10],
-        )
-    except Exception:
-        return None, None
+    return str(games_df["game_date"].min())[:10], str(games_df["game_date"].max())[:10]
 
 
 def _is_technical_gate_failure(gate_result):
@@ -222,41 +207,21 @@ def _report_promotion_outcome(gate_result, models_dir=None, games_df=None,
     """Print outcome, both holdout metric sets, dates, backup and CV."""
     if not verbose:
         return
-    if not isinstance(gate_result, dict):
-        print(f"Promotion outcome: error (invalid gate result: {gate_result!r})")
-        return
-    decision = gate_result.get("decision") or gate_result.get("outcome") or "unknown"
+    decision = gate_result.get("decision") or "unknown"
     print(f"Promotion outcome: {decision}")
 
     reasons = gate_result.get("reasons") or gate_result.get("errors") or []
-    if isinstance(reasons, str):
-        reasons = [reasons]
     if reasons:
         print(f"  Reasons: {', '.join(str(r) for r in reasons)}")
 
     if cutoff is not None:
         print(f"  Incumbent cutoff (trained_at): {cutoff}")
     start, end = _games_date_range(games_df)
-    if start is not None:
-        try:
-            n_games = len(games_df)
-        except Exception:
-            n_games = "?"
-        print(f"  Data dates: {start} -> {end} ({n_games} games)")
+    print(f"  Data dates: {start} -> {end} ({len(games_df)} games)")
 
     gate_dates = gate_result.get("dates")
     if isinstance(gate_dates, dict) and gate_dates:
-        parts = []
-        for key in ("cutoff", "incumbent_team_cutoff", "incumbent_player_cutoff",
-                    "data_max_date", "train_max_date", "holdout_start",
-                    "holdout_end", "new_date_count"):
-            if gate_dates.get(key) is not None:
-                parts.append(f"{key}={gate_dates[key]}")
-        for key, value in gate_dates.items():
-            if key not in ("cutoff", "incumbent_team_cutoff", "incumbent_player_cutoff",
-                           "data_max_date", "train_max_date", "holdout_start",
-                           "holdout_end", "new_date_count") and value is not None:
-                parts.append(f"{key}={value}")
+        parts = [f"{key}={value}" for key, value in gate_dates.items() if value is not None]
         if parts:
             print(f"  Dates: {', '.join(parts)}")
 
@@ -294,45 +259,24 @@ def _report_promotion_outcome(gate_result, models_dir=None, games_df=None,
             if not isinstance(entry, dict) or not entry:
                 continue
             team_cv = entry.get("team") if isinstance(entry.get("team"), dict) else entry
-            print(
-                f"  {label.capitalize()} CV: "
-                f"Accuracy={_fmt_metric(team_cv.get('cv_accuracy'), 3)} | "
-                f"Brier={_fmt_metric(team_cv.get('cv_brier'))} | "
-                f"LogLoss={_fmt_metric(team_cv.get('cv_log_loss'))} | "
-                f"ECE={_fmt_metric(team_cv.get('cv_ece'))} | "
-                f"MarginRMSE={_fmt_metric(team_cv.get('cv_margin_rmse'), 2)} | "
-                f"MarginMAE={_fmt_metric(team_cv.get('cv_margin_mae'), 2)}"
-            )
+            print(f"  {label.capitalize()} CV: {_team_cv_text(team_cv)}")
             props_cv = entry.get("props") if isinstance(entry.get("props"), dict) else {}
             if props_cv.get("minutes_cv_mae") is not None:
                 print(f"    {label} props CV minutes MAE={_fmt_metric(props_cv.get('minutes_cv_mae'), 3)}")
 
     cv = dict(cv_metrics or {})
     if models_dir:
-        meta = _load_model_metadata(models_dir, "team_model_metadata.pkl")
+        meta = _load_meta(os.path.join(models_dir, "team_model_metadata.pkl")) or {}
         for key in ("cv_accuracy", "cv_brier", "cv_log_loss", "cv_ece",
                     "cv_margin_rmse", "cv_margin_mae", "margin_residual_std"):
             if key not in cv and meta.get(key) is not None:
                 cv[key] = meta.get(key)
     if cv:
-        parts = []
-        if cv.get("cv_accuracy") is not None:
-            parts.append(f"Accuracy={_fmt_metric(cv.get('cv_accuracy'), 3)}")
-        if cv.get("cv_brier") is not None:
-            parts.append(f"Brier={_fmt_metric(cv.get('cv_brier'))}")
-        if cv.get("cv_log_loss") is not None:
-            parts.append(f"LogLoss={_fmt_metric(cv.get('cv_log_loss'))}")
-        if cv.get("cv_ece") is not None:
-            parts.append(f"ECE={_fmt_metric(cv.get('cv_ece'))}")
-        if cv.get("cv_margin_rmse") is not None:
-            parts.append(f"MarginRMSE={_fmt_metric(cv.get('cv_margin_rmse'), 2)}")
-        if cv.get("cv_margin_mae") is not None:
-            parts.append(f"MarginMAE={_fmt_metric(cv.get('cv_margin_mae'), 2)}")
-        print(f"  Active team CV: {' | '.join(parts) if parts else cv}")
+        print(f"  Active team CV: {_team_cv_text(cv, skip_missing=True) or cv}")
     else:
         print("  Active team CV: unavailable")
     if models_dir:
-        player = _load_model_metadata(models_dir, "player_model_metadata.pkl")
+        player = _load_meta(os.path.join(models_dir, "player_model_metadata.pkl")) or {}
         for stat, mae in (player.get("cv_scores") or {}).items():
             rmse = (player.get("cv_rmse") or {}).get(stat)
             brier = (player.get("cv_ou_brier") or {}).get(stat)
@@ -343,10 +287,7 @@ def _report_promotion_outcome(gate_result, models_dir=None, games_df=None,
 def _record_promotion_training(cv_accuracy, training_samples, days_back, mode,
                                tune, decision, backup, gate_result):
     """Persist a training-history row; only called after a publish."""
-    cand = {}
-    if isinstance(gate_result, dict):
-        metrics = gate_result.get("metrics") if isinstance(gate_result.get("metrics"), dict) else {}
-        cand = metrics.get("candidate") or {}
+    cand = (gate_result.get("metrics") or {}).get("candidate") or {}
     notes_parts = [f"{decision} via NBA promotion gate ({mode}, tune={tune})"]
     if backup:
         notes_parts.append(f"backup={backup}")
@@ -365,7 +306,7 @@ def _record_promotion_training(cv_accuracy, training_samples, days_back, mode,
 
 
 def _promoted_team_model_result(models_dir, gate_result, games_df):
-    meta = _load_model_metadata(models_dir, "team_model_metadata.pkl")
+    meta = _load_meta(os.path.join(models_dir, "team_model_metadata.pkl")) or {}
     cv_accuracy = _numeric(meta.get("cv_accuracy"))
     if cv_accuracy is None and isinstance(gate_result, dict):
         gate_cv = gate_result.get("cv") if isinstance(gate_result.get("cv"), dict) else {}
@@ -425,25 +366,16 @@ def _promoted_team_model_result(models_dir, gate_result, games_df):
 
 
 def _promoted_player_model_result(models_dir, gate_result):
-    meta = _load_model_metadata(models_dir, "player_model_metadata.pkl")
-    holdout_props = {}
-    if isinstance(gate_result, dict) and isinstance(gate_result.get("metrics"), dict):
-        cand = gate_result["metrics"].get("candidate") or {}
-        if isinstance(cand, dict):
-            holdout_props = cand.get("props") or {}
-    gate_props_cv = {}
-    if isinstance(gate_result, dict) and isinstance(gate_result.get("cv"), dict):
-        cand_cv = gate_result["cv"].get("candidate") or {}
-        if isinstance(cand_cv, dict) and isinstance(cand_cv.get("props"), dict):
-            gate_props_cv = cand_cv["props"]
+    meta = _load_meta(os.path.join(models_dir, "player_model_metadata.pkl")) or {}
+    candidate = (gate_result.get("metrics") or {}).get("candidate") or {}
     return {
-        "minutes_cv_mae": meta.get("minutes_cv_mae") if meta.get("minutes_cv_mae") is not None else gate_props_cv.get("minutes_cv_mae"),
-        "cv_scores": meta.get("cv_scores") or gate_props_cv.get("cv_scores") or {},
-        "cv_rmse": meta.get("cv_rmse") or gate_props_cv.get("cv_rmse") or {},
-        "cv_ou_brier": meta.get("cv_ou_brier") or gate_props_cv.get("cv_ou_brier") or {},
+        "minutes_cv_mae": meta.get("minutes_cv_mae"),
+        "cv_scores": meta.get("cv_scores") or {},
+        "cv_rmse": meta.get("cv_rmse") or {},
+        "cv_ou_brier": meta.get("cv_ou_brier") or {},
         "feature_importance": meta.get("feature_importance") or {},
         "trained": True,
-        "holdout_metrics": holdout_props,
+        "holdout_metrics": candidate.get("props") or {},
     }
 
 
@@ -509,11 +441,8 @@ def _bootstrap_initial_models(games_df, box_scores_df, models_dir, tune=False, v
             X_team, y_winner, y_margin, meta_team = team_trainer.prepare_training_data(
                 games_df, box_scores_df
             )
-        try:
-            n_team = len(X_team) if X_team is not None else 0
-        except Exception:
-            n_team = 0
-        if X_team is None or n_team < 50:
+        n_team = 0 if X_team is None else len(X_team)
+        if n_team < 50:
             errors.append("Insufficient team training data")
             return False, {"trained": False}, {"trained": False}, errors, None
 
@@ -530,18 +459,12 @@ def _bootstrap_initial_models(games_df, box_scores_df, models_dir, tune=False, v
         prop_trainer.train_all_models(
             games_df, box_scores_df, min_prior_games=5, tune=tune
         )
-        is_trained = getattr(prop_trainer, "is_trained", None)
-        if isinstance(is_trained, dict):
-            try:
-                prop_types = list(PlayerPropModelTrainer.PROP_TYPES)
-            except Exception:
-                prop_types = ["Points", "Rebounds", "Assists", "3-Pointers"]
-            missing = [pt for pt in prop_types if not is_trained.get(pt, False)]
-            if missing:
-                errors.append(
-                    "Bootstrap prop training incomplete for: " + ", ".join(missing)
-                )
-                return False, {"trained": False}, {"trained": False}, errors, None
+        missing = [pt for pt in PlayerPropModelTrainer.PROP_TYPES if not prop_trainer.is_trained.get(pt, False)]
+        if missing:
+            errors.append(
+                "Bootstrap prop training incomplete for: " + ", ".join(missing)
+            )
+            return False, {"trained": False}, {"trained": False}, errors, None
         prop_trainer.save_models()
 
         last_game = _max_game_date_str(games_df)
@@ -587,35 +510,6 @@ def _run_espn_sync(espn_season=DEFAULT_ESPN_SEASON):
     except Exception as e:
         print(f"  ESPN sync failed: {e}")
         return None
-
-
-def enrich_team_stats_with_rest(team_stats_df):
-    """Add current rest_days and is_b2b columns based on each team's most recent completed game."""
-    gr = load_clean_game_results()
-    today = datetime.now().date()
-    rest_map = {}
-    if not gr.empty:
-        last_game = {}
-        for row in gr.to_dict("records"):
-            last_game[row["home_team"]] = row["game_date"]
-            last_game[row["away_team"]] = row["game_date"]
-        for team, last_date in last_game.items():
-            rest_map[team] = min(max((today - pd.to_datetime(last_date).date()).days, 1), 7)
-
-    df = team_stats_df.copy()
-    df["rest_days"] = df["team_abbrev"].map(rest_map).fillna(3).astype(float)
-    df["is_b2b"] = (df["rest_days"] <= 1).astype(float)
-    return df
-
-
-def load_cached_game_results(days=None, anchor_to_max_date=True):
-    """Load deduplicated, chronologically sorted (ASC) game results from SQLite."""
-    return load_clean_game_results(days=days, anchor_to_max_date=anchor_to_max_date)
-
-
-def load_cached_player_box_scores(days=None, games_df=None, anchor_to_max_date=True):
-    """Load DNP-filtered, date-aligned played player box scores from SQLite."""
-    return load_clean_player_box_scores(games_df=games_df, days=days, anchor_to_max_date=anchor_to_max_date)
 
 
 def _sync_recent_api_data_into_cache(days_back):
@@ -671,10 +565,6 @@ def run_training(days_back=None, use_cache=True, tune=False, verbose=True, espn_
     bootstrap initial models into a temp dir and publish them safely.
     A model-training history record is written only after a publish.
     """
-    if models_dir is None and "model_dir" in gate_kwargs:
-        models_dir = gate_kwargs.pop("model_dir")
-    else:
-        gate_kwargs.pop("model_dir", None)
     resolved_models_dir = models_dir or MODELS_DIR
 
     mode = "CACHED DATA" if use_cache else "API REFRESH + CACHED DATA"
@@ -686,13 +576,11 @@ def run_training(days_back=None, use_cache=True, tune=False, verbose=True, espn_
         print("=" * 68)
 
     results = {
-        "team_model": {},
-        "player_models": {},
+        "team_model": {"trained": False},
+        "player_models": {"trained": False},
         "errors": [],
         "decision": None,
-        "outcome": None,
         "promotion_gate": None,
-        "gate_result": None,
         "metrics": {},
         "dates": {},
         "cv": {},
@@ -719,10 +607,7 @@ def run_training(days_back=None, use_cache=True, tune=False, verbose=True, espn_
         msg = "No cached game results found"
         results["errors"].append(msg)
         results["decision"] = "insufficient_data"
-        results["outcome"] = "insufficient_data"
         results["technical_error"] = msg
-        results["team_model"] = {"trained": False}
-        results["player_models"] = {"trained": False}
         if verbose:
             print(f"\n{msg}")
         return results
@@ -739,14 +624,7 @@ def run_training(days_back=None, use_cache=True, tune=False, verbose=True, espn_
     if verbose:
         start, end = _games_date_range(games_df)
         print(f"\nLoaded {len(games_df)} deduplicated games ({start} -> {end})")
-        try:
-            n_players = (
-                box_scores_df["player_name"].nunique()
-                if not box_scores_df.empty and "player_name" in box_scores_df.columns
-                else 0
-            )
-        except Exception:
-            n_players = 0
+        n_players = box_scores_df["player_name"].nunique() if "player_name" in box_scores_df.columns else 0
         print(f"Loaded {len(box_scores_df)} played player box-score rows ({n_players} unique players)")
 
     try:
@@ -769,29 +647,13 @@ def run_training(days_back=None, use_cache=True, tune=False, verbose=True, espn_
         msg = f"Promotion gate failed: {exc}"
         results["errors"].append(msg)
         results["decision"] = "error"
-        results["outcome"] = "error"
         results["technical_error"] = str(exc)
-        results["team_model"] = {"trained": False}
-        results["player_models"] = {"trained": False}
-        if verbose:
-            print(f"\n{msg}")
-        return results
-
-    if not isinstance(gate_result, dict):
-        msg = f"Promotion gate failed: invalid gate result {gate_result!r}"
-        results["errors"].append(msg)
-        results["decision"] = "error"
-        results["outcome"] = "error"
-        results["technical_error"] = msg
-        results["team_model"] = {"trained": False}
-        results["player_models"] = {"trained": False}
         if verbose:
             print(f"\n{msg}")
         return results
 
     results["promotion_gate"] = gate_result
-    results["gate_result"] = gate_result
-    decision = gate_result.get("decision") or gate_result.get("outcome")
+    decision = gate_result.get("decision")
     metrics = gate_result.get("metrics") if isinstance(gate_result.get("metrics"), dict) else {}
     results["metrics"] = metrics
     results["dates"] = gate_result.get("dates") if isinstance(gate_result.get("dates"), dict) else {}
@@ -799,8 +661,6 @@ def run_training(days_back=None, use_cache=True, tune=False, verbose=True, espn_
     results["backup"] = gate_result.get("backup")
     results["holdout"] = gate_result.get("holdout")
     reasons = gate_result.get("reasons") or []
-    if isinstance(reasons, str):
-        reasons = [reasons]
 
     # --- Bootstrap: only on a genuine no-incumbent verdict ---
     if decision == "no_incumbent":
@@ -812,10 +672,7 @@ def run_training(days_back=None, use_cache=True, tune=False, verbose=True, espn_
             )
             results["errors"].append(msg)
             results["decision"] = "rejected"
-            results["outcome"] = "rejected"
             results["technical_error"] = msg
-            results["team_model"] = {"trained": False}
-            results["player_models"] = {"trained": False}
             _report_promotion_outcome(
                 dict(gate_result, decision="rejected", reasons=[msg]),
                 models_dir=resolved_models_dir, games_df=games_df,
@@ -832,10 +689,7 @@ def run_training(days_back=None, use_cache=True, tune=False, verbose=True, espn_
         results["errors"].extend(boot_errors)
         if not published:
             results["decision"] = "error" if tech else "rejected"
-            results["outcome"] = results["decision"]
             results["technical_error"] = tech or "; ".join(boot_errors) or "Bootstrap failed"
-            results["team_model"] = team_result or {"trained": False}
-            results["player_models"] = player_result or {"trained": False}
             _report_promotion_outcome(
                 dict(gate_result, decision=results["decision"], reasons=boot_errors),
                 models_dir=resolved_models_dir, games_df=games_df,
@@ -844,7 +698,6 @@ def run_training(days_back=None, use_cache=True, tune=False, verbose=True, espn_
             return results
 
         results["decision"] = "promote"
-        results["outcome"] = "promote"
         results["published"] = True
         results["bootstrap"] = True
         results["trained"] = True
@@ -870,7 +723,6 @@ def run_training(days_back=None, use_cache=True, tune=False, verbose=True, espn_
 
     # --- Incumbent gate verdicts ---
     results["decision"] = decision
-    results["outcome"] = decision
 
     if decision == "promote" and gate_result.get("published") is not False:
         team_result = _promoted_team_model_result(resolved_models_dir, gate_result, games_df)
@@ -892,10 +744,6 @@ def run_training(days_back=None, use_cache=True, tune=False, verbose=True, espn_
         )
         return results
 
-    results["published"] = False
-    results["trained"] = False
-    results["team_model"] = {"trained": False}
-    results["player_models"] = {"trained": False}
     error_list = [str(r) for r in reasons] if reasons else [
         f"Promotion gate decision: {decision}" if decision else "Promotion gate failed"
     ]

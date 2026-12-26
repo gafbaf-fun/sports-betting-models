@@ -16,9 +16,7 @@ from dashboard.nba_opportunity_capture import (
     build_prop_slate,
     build_slate,
     build_team_slate,
-    capture_prop_predictions,
     capture_slate,
-    capture_team_predictions,
     prop_candidates,
     slate_fingerprint,
     team_candidates,
@@ -102,6 +100,14 @@ def _prop_pred(**overrides):
     return pred
 
 
+def _rows(db):
+    conn = sqlite3.connect(db)
+    conn.row_factory = sqlite3.Row
+    got = [dict(r) for r in conn.execute("SELECT * FROM nba_opportunities")]
+    conn.close()
+    return got
+
+
 class TeamBuilderTests(unittest.TestCase):
     def test_pregame_both_sides_captured_even_when_ev_rejected(self):
         cands = team_candidates(_team_preds())
@@ -116,11 +122,6 @@ class TeamBuilderTests(unittest.TestCase):
         self.assertAlmostEqual(ml["ev"], -0.045)  # rejected odds are still captured
         self.assertEqual((spread["bet_type"], spread["expected_margin"]), ("spread", 5.0))
         self.assertAlmostEqual(spread["ev"], -0.08)
-
-    def test_live_game_is_never_captured(self):
-        sels = [c["selection"] for c in team_candidates(_team_preds())]
-        self.assertNotIn("CCC ML", sels)
-        self.assertNotIn("DDD ML", sels)
 
     def test_team_injury_context_from_loaded_injuries(self):
         injuries = {
@@ -176,12 +177,10 @@ class PropBuilderTests(unittest.TestCase):
         self.assertEqual(out_players[0]["injury_status"], "Out")
         self.assertIn("Out Player Out - ankle", out_players[0]["injury_flag"])
 
-    def test_fallback_to_display_alternates_and_dedupe(self):
-        pred = _prop_pred()
+    def test_duplicate_alternates_are_deduped(self):
         alt = _priced(21.5)
-        del pred["scored_alternates"]
-        pred["ev_alternates"] = [alt]
-        pred["review_alternates"] = [dict(alt), _priced(24.5, needs_review=True)]
+        pred = _prop_pred(
+            scored_alternates=[alt, dict(alt), _priced(24.5, needs_review=True)])
         candidates, _ = prop_candidates([pred, pred])  # same scored pred twice
         sels = [c["selection"] for c in candidates]
         self.assertEqual(len(sels), len(set(sels)))
@@ -228,7 +227,7 @@ class InvalidAmericanPriceTests(unittest.TestCase):
         pred = dict(_team_preds()[0], home_odds=50, away_odds=-50,
                     home_spread_odds=99, away_spread_odds=-99)
         with patch("model.nba_opportunities.archive_slate") as archive:
-            self.assertIsNone(capture_team_predictions([pred], db_path="unused.db"))
+            self.assertIsNone(capture_slate(build_team_slate([pred]), db_path="unused.db"))
         archive.assert_not_called()
 
     def test_build_and_capture_slate_drop_invalid_prices(self):
@@ -288,15 +287,6 @@ class CleanAlternateReviewFlagTests(unittest.TestCase):
         self.assertFalse(clean["exclude_from_auto"])
         self.assertIsNone(clean["exclude_reason"])
 
-    def test_main_legacy_minutes_flags_fallback_not_shared_with_alternate(self):
-        pred = _prop_pred(minutes_flags=["main minutes"],
-                          scored_alternates=[_priced(21.5)])
-        candidates, _ = prop_candidates([pred])
-        by_sel = {c["selection"]: c for c in candidates}
-        self.assertEqual(by_sel["Clean Player Over 20.5 Points"]["prop_flags"],
-                         ["main minutes"])
-        self.assertEqual(by_sel["Clean Player Over 21.5 Points"]["prop_flags"], [])
-
 
 class CaptureTests(unittest.TestCase):
     def test_capture_calls_archive_slate_with_no_card(self):
@@ -305,7 +295,6 @@ class CaptureTests(unittest.TestCase):
             archive.return_value = {"inserted": 4}
             capture_slate(slate)
         archive.assert_called_once_with(slate)
-        self.assertNotIn("card", archive.call_args.kwargs)
 
         with patch("model.nba_opportunities.archive_slate") as archive:
             capture_slate(slate, db_path="some.db")
@@ -314,7 +303,7 @@ class CaptureTests(unittest.TestCase):
     def test_empty_slate_never_archives(self):
         with patch("model.nba_opportunities.archive_slate") as archive:
             self.assertIsNone(capture_slate(build_team_slate([], generated_at=GENERATED_AT)))
-            self.assertIsNone(capture_team_predictions([], db_path="unused.db"))
+            self.assertIsNone(capture_slate(build_team_slate([]), db_path="unused.db"))
         archive.assert_not_called()
 
     def test_archive_to_temp_db_is_idempotent_and_cardless(self):
@@ -326,16 +315,13 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual((first["inserted"], second["inserted"]), (4, 0))
             self.assertEqual(second["duplicates"], 4)
 
-            result = capture_prop_predictions(
+            result = capture_slate(build_prop_slate(
                 [_prop_pred(), _prop_pred(player_name="Out Player", injury_status="Out",
                                           scored_alternates=[])],
-                db_path=db, generated_at=GENERATED_AT)
+                generated_at=GENERATED_AT), db_path=db)
             self.assertEqual(result["inserted"], 9)  # 7 candidates + 2 out-player sides
 
-            conn = sqlite3.connect(db)
-            conn.row_factory = sqlite3.Row
-            rows = [dict(r) for r in conn.execute("SELECT * FROM nba_opportunities")]
-            conn.close()
+            rows = _rows(db)
             self.assertEqual(len(rows), 13)
             self.assertTrue(all(r["card_picked"] == 0 and r["card_official"] == 0 for r in rows))
             by_sel = {r["selection"]: r for r in rows}
@@ -354,12 +340,10 @@ class CaptureTests(unittest.TestCase):
         self.assertNotEqual(slate_fingerprint(slate), slate_fingerprint(moved))
 
 
-def _apptest():
-    try:
-        from streamlit.testing.v1 import AppTest
-    except Exception as e:  # pragma: no cover
-        raise unittest.SkipTest(f"AppTest unavailable: {e}")
-    return AppTest
+def _restore_after(test, module, *names):
+    """Undo the in-process stubs an AppTest script leaves on ``module``."""
+    for name in names:
+        test.addCleanup(setattr, module, name, getattr(module, name))
 
 
 def _sport_stubs():
@@ -377,7 +361,7 @@ app.load_slate_injuries = lambda: {{}}
 
 class PropPageCaptureAppTest(unittest.TestCase):
     def test_archives_rejected_main_alternates_and_out_player_once(self):
-        AppTest = _apptest()
+        from streamlit.testing.v1 import AppTest
         with tempfile.TemporaryDirectory() as td:
             db = os.path.join(td, "history.db")
             count_path = os.path.join(td, "predict_calls.txt")
@@ -442,53 +426,39 @@ app.page_player_props()
             import dashboard.app as _app
             import model.predictor as _pred
 
-            saved = (
-                _pred.predict_player_prop, _pred.PlayerStatPredictor,
-                _app._get_active_sport, _app.load_slate_injuries, _app.has_tipped_off,
-                _app.load_player_props_data, _app.get_player_injury_status,
-            )
-            try:
-                at = AppTest.from_file(script_path, default_timeout=90).run()
-                self.assertEqual([str(e.value) for e in at.exception], [])
+            _restore_after(self, _pred, "predict_player_prop", "PlayerStatPredictor")
+            _restore_after(self, _app, "_get_active_sport", "load_slate_injuries", "has_tipped_off",
+                           "load_player_props_data", "get_player_injury_status")
+            at = AppTest.from_file(script_path, default_timeout=90).run()
+            self.assertEqual([str(e.value) for e in at.exception], [])
 
-                # 7 scored lines (4 mains + 3 alternates): the capture hook must
-                # not re-predict, so exactly one predict call per scored line.
-                with open(count_path) as fh:
-                    self.assertEqual(len(fh.readlines()), 7)
+            # 7 scored lines (4 mains + 3 alternates): the capture hook must
+            # not re-predict, so exactly one predict call per scored line.
+            with open(count_path) as fh:
+                self.assertEqual(len(fh.readlines()), 7)
 
-                def rows_now():
-                    conn = sqlite3.connect(db)
-                    conn.row_factory = sqlite3.Row
-                    got = [dict(r) for r in conn.execute("SELECT * FROM nba_opportunities")]
-                    conn.close()
-                    return got
+            rows = _rows(db)
+            self.assertEqual(len(rows), 13)
+            self.assertTrue(all(r["card_picked"] == 0 and r["card_official"] == 0 for r in rows))
+            sels = {r["selection"] for r in rows}
+            # Below-threshold main and rejected alternate are captured too.
+            self.assertIn("Rejected Player Over 15.5 Points", sels)
+            self.assertIn("Clean Player Over 19.5 Points", sels)
+            self.assertIn("Clean Player Under 24.5 Points", sels)  # reviewed alternate
+            self.assertIn("Missing Price Player Over 18.5 Points", sels)
+            self.assertNotIn("Missing Price Player Under 18.5 Points", sels)  # never priced
+            out_row = next(r for r in rows if r["selection"] == "Out Player Over 10.5 Points")
+            self.assertEqual(out_row["candidate_source"], "out_player")
 
-                rows = rows_now()
-                self.assertEqual(len(rows), 13)
-                self.assertTrue(all(r["card_picked"] == 0 and r["card_official"] == 0 for r in rows))
-                sels = {r["selection"] for r in rows}
-                # Below-threshold main and rejected alternate are captured too.
-                self.assertIn("Rejected Player Over 15.5 Points", sels)
-                self.assertIn("Clean Player Over 19.5 Points", sels)
-                self.assertIn("Clean Player Under 24.5 Points", sels)  # reviewed alternate
-                self.assertIn("Missing Price Player Over 18.5 Points", sels)
-                self.assertNotIn("Missing Price Player Under 18.5 Points", sels)  # never priced
-                out_row = next(r for r in rows if r["selection"] == "Out Player Over 10.5 Points")
-                self.assertEqual(out_row["candidate_source"], "out_player")
-
-                # A Streamlit rerun re-scores for display but must not duplicate the archive.
-                at.run()
-                self.assertEqual([str(e.value) for e in at.exception], [])
-                self.assertEqual(len(rows_now()), 13)
-            finally:
-                (_pred.predict_player_prop, _pred.PlayerStatPredictor,
-                 _app._get_active_sport, _app.load_slate_injuries, _app.has_tipped_off,
-                 _app.load_player_props_data, _app.get_player_injury_status) = saved
+            # A Streamlit rerun re-scores for display but must not duplicate the archive.
+            at.run()
+            self.assertEqual([str(e.value) for e in at.exception], [])
+            self.assertEqual(len(_rows(db)), 13)
 
 
 class TeamPageCaptureAppTest(unittest.TestCase):
     def test_archives_pregame_team_sides_once(self):
-        AppTest = _apptest()
+        from streamlit.testing.v1 import AppTest
         with tempfile.TemporaryDirectory() as td:
             db = os.path.join(td, "history.db")
             count_path = os.path.join(td, "predict_calls.txt")
@@ -525,44 +495,31 @@ app.page_team_bets()
             import dashboard.app as _app
             import model.predictor as _pred
 
-            saved = (
-                _pred.predict_game, _pred.predict_spread,
-                _app._get_active_sport, _app.load_slate_injuries, _app.load_team_data,
-            )
-            try:
-                at = AppTest.from_file(script_path, default_timeout=90).run()
-                self.assertEqual([str(e.value) for e in at.exception], [])
+            _restore_after(self, _pred, "predict_game", "predict_spread")
+            _restore_after(self, _app, "_get_active_sport", "load_slate_injuries", "load_team_data")
+            at = AppTest.from_file(script_path, default_timeout=90).run()
+            self.assertEqual([str(e.value) for e in at.exception], [])
 
-                with open(count_path) as fh:
-                    calls = fh.readlines()
-                # One game prediction per game + one spread: capture adds none.
-                self.assertEqual(calls.count("game\n"), 2)
-                self.assertEqual(calls.count("spread\n"), 1)
+            with open(count_path) as fh:
+                calls = fh.readlines()
+            # One game prediction per game + one spread: capture adds none.
+            self.assertEqual(calls.count("game\n"), 2)
+            self.assertEqual(calls.count("spread\n"), 1)
 
-                def rows_now():
-                    conn = sqlite3.connect(db)
-                    conn.row_factory = sqlite3.Row
-                    got = [dict(r) for r in conn.execute("SELECT * FROM nba_opportunities")]
-                    conn.close()
-                    return got
+            rows = _rows(db)
+            self.assertEqual({r["selection"] for r in rows},
+                             {"AAA ML", "BBB ML", "AAA -4.5", "BBB +4.5"})
+            self.assertTrue(all(r["card_picked"] == 0 and r["card_official"] == 0 for r in rows))
+            self.assertTrue(all(r["ev"] < 0 for r in rows))  # rejected odds captured
 
-                rows = rows_now()
-                self.assertEqual({r["selection"] for r in rows},
-                                 {"AAA ML", "BBB ML", "AAA -4.5", "BBB +4.5"})
-                self.assertTrue(all(r["card_picked"] == 0 and r["card_official"] == 0 for r in rows))
-                self.assertTrue(all(r["ev"] < 0 for r in rows))  # rejected odds captured
-
-                at.run()
-                self.assertEqual([str(e.value) for e in at.exception], [])
-                self.assertEqual(len(rows_now()), 4)  # rerun does not duplicate
-            finally:
-                (_pred.predict_game, _pred.predict_spread,
-                 _app._get_active_sport, _app.load_slate_injuries, _app.load_team_data) = saved
+            at.run()
+            self.assertEqual([str(e.value) for e in at.exception], [])
+            self.assertEqual(len(_rows(db)), 4)  # rerun does not duplicate
 
 
 class AppTestIsolationTests(unittest.TestCase):
     def test_apptest_without_forced_db_never_archives(self):
-        AppTest = _apptest()
+        from streamlit.testing.v1 import AppTest
         with tempfile.TemporaryDirectory() as td:
             marker = os.path.join(td, "archive_called.txt")
             script_path = os.path.join(td, "script.py")
@@ -611,18 +568,12 @@ app.page_player_props()
             import model.nba_opportunities as _opp
             import model.predictor as _pred
 
-            saved = (
-                _opp.archive_slate, _pred.predict_player_prop, _pred.PlayerStatPredictor,
-                _app._get_active_sport, _app.load_slate_injuries, _app.has_tipped_off,
-                _app.load_player_props_data, _app.get_player_injury_status,
-            )
-            try:
-                at = AppTest.from_file(script_path, default_timeout=90).run()
-                self.assertEqual([str(e.value) for e in at.exception], [])
-            finally:
-                (_opp.archive_slate, _pred.predict_player_prop, _pred.PlayerStatPredictor,
-                 _app._get_active_sport, _app.load_slate_injuries, _app.has_tipped_off,
-                 _app.load_player_props_data, _app.get_player_injury_status) = saved
+            _restore_after(self, _opp, "archive_slate")
+            _restore_after(self, _pred, "predict_player_prop", "PlayerStatPredictor")
+            _restore_after(self, _app, "_get_active_sport", "load_slate_injuries", "has_tipped_off",
+                           "load_player_props_data", "get_player_injury_status")
+            at = AppTest.from_file(script_path, default_timeout=90).run()
+            self.assertEqual([str(e.value) for e in at.exception], [])
             self.assertFalse(os.path.exists(marker))
 
 

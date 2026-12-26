@@ -13,7 +13,6 @@ from config import DATABASE_PATH, NBA_CURRENT_SEASON_YEAR
 from model.utils import american_to_implied_prob, is_valid_minutes
 
 _INITIALIZED_DBS = set()
-_ALLOWED_STAT_COLS = {"pts", "reb", "ast", "fg3m", "blk", "stl", "tov", "min"}
 
 _TABLE_DDLS = (
     """CREATE TABLE IF NOT EXISTS team_stats (
@@ -189,33 +188,12 @@ def _append_df(table, df, conn=None):
         out.to_sql(table, c, if_exists="append", index=False)
 
 
-def _get_latest(table, conn=None):
-    """Fetch rows matching the latest fetched_at timestamp from a table."""
-    with _db_session(conn) as c:
-        return pd.read_sql_query(
-            f"SELECT * FROM {table} WHERE fetched_at = (SELECT MAX(fetched_at) FROM {table})",
-            c,
-        )
-
-
 def save_team_stats(df, conn=None):
     _append_df("team_stats", df, conn)
 
 
-def save_player_stats(df, conn=None):
-    _append_df("player_stats", df, conn)
-
-
 def save_odds(df, conn=None):
     _append_df("odds", df, conn)
-
-
-def save_player_prop_odds(props_df, conn=None):
-    _append_df("player_prop_odds", props_df, conn)
-
-
-def get_latest_team_stats(conn=None):
-    return _get_latest("team_stats", conn)
 
 
 def get_latest_team_stats_deduped(conn=None):
@@ -225,39 +203,6 @@ def get_latest_team_stats_deduped(conn=None):
     if not df.empty and "team_abbrev" in df.columns:
         df = df.drop_duplicates(subset=["team_abbrev"], keep="first")
     return df
-
-
-def get_latest_player_stats(conn=None):
-    return _get_latest("player_stats", conn)
-
-
-def get_latest_odds(conn=None):
-    return _get_latest("odds", conn)
-
-
-def get_latest_player_props(conn=None):
-    return _get_latest("player_prop_odds", conn)
-
-
-def save_prediction(prediction_data, conn=None):
-    with _db_session(conn) as c:
-        c.execute(
-            """INSERT INTO predictions
-               (game_id, game_date, home_team, away_team, home_win_prob,
-                away_win_prob, predicted_winner, model_version)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                prediction_data.get("game_id"),
-                prediction_data.get("game_date"),
-                prediction_data.get("home_team"),
-                prediction_data.get("away_team"),
-                prediction_data.get("home_win_prob"),
-                prediction_data.get("away_win_prob"),
-                prediction_data.get("predicted_winner"),
-                prediction_data.get("model_version", "v1"),
-            ),
-        )
-        c.commit()
 
 
 def save_ev_opportunity(ev_data, conn=None):
@@ -283,27 +228,6 @@ def save_ev_opportunity(ev_data, conn=None):
         c.commit()
 
 
-def get_ev_opportunities(limit=50, conn=None):
-    with _db_session(conn) as c:
-        return pd.read_sql_query(
-            "SELECT * FROM ev_opportunities ORDER BY flagged_at DESC LIMIT ?",
-            c,
-            params=(int(limit),),
-        )
-
-
-def clear_old_data(days=7, conn=None):
-    with _db_session(conn) as c:
-        modifier = f"-{int(days)} days"
-        for table in ("team_stats", "player_stats", "odds"):
-            c.execute(f"DELETE FROM {table} WHERE fetched_at < datetime('now', ?)", (modifier,))
-        c.commit()
-
-
-# ============================================
-# Historical Odds Snapshot Functions
-# ============================================
-
 def save_odds_snapshot(odds_df, conn=None):
     """Save current odds as a snapshot for historical line movement tracking."""
     if odds_df is None or odds_df.empty:
@@ -328,40 +252,6 @@ def save_odds_snapshot(odds_df, conn=None):
         )
         c.commit()
 
-
-def get_odds_history(game_id, market_type="h2h", conn=None):
-    with _db_session(conn) as c:
-        return pd.read_sql_query(
-            "SELECT * FROM odds_snapshots WHERE game_id = ? AND market_type = ? ORDER BY snapshot_time ASC",
-            c,
-            params=(game_id, market_type),
-        )
-
-
-def get_line_movement(game_id, conn=None):
-    history = get_odds_history(game_id, "h2h", conn)
-    if history.empty or len(history) < 2:
-        return None
-    first, last = history.iloc[0], history.iloc[-1]
-    return {
-        "game_id": game_id,
-        "home_team": first["home_team"],
-        "away_team": first["away_team"],
-        "opening_home_odds": first["home_price"],
-        "opening_away_odds": first["away_price"],
-        "current_home_odds": last["home_price"],
-        "current_away_odds": last["away_price"],
-        "home_movement": (last["home_price"] - first["home_price"]) if first["home_price"] and last["home_price"] else 0,
-        "away_movement": (last["away_price"] - first["away_price"]) if first["away_price"] and last["away_price"] else 0,
-        "snapshots": len(history),
-        "first_seen": first["snapshot_time"],
-        "last_seen": last["snapshot_time"],
-    }
-
-
-# ============================================
-# Player Game Stats Functions
-# ============================================
 
 def save_player_game_stats(stats_df, conn=None):
     """Batch-save player box score stats (skipping DNP rows and duplicates)."""
@@ -393,34 +283,6 @@ def save_player_game_stats(stats_df, conn=None):
         c.commit()
         return c.total_changes - before
 
-
-def get_player_stat_for_game(player_name, game_date, stat_type, conn=None):
-    if stat_type not in _ALLOWED_STAT_COLS:
-        raise ValueError(f"Unsupported stat column: {stat_type}")
-    if hasattr(game_date, "strftime"):
-        game_date = game_date.strftime("%Y-%m-%d")
-    with _db_session(conn) as c:
-        row = c.execute(
-            f"SELECT {stat_type} FROM player_game_stats WHERE player_name LIKE ? AND game_date >= date(?) ORDER BY game_date ASC LIMIT 1",
-            (f"%{player_name}%", game_date),
-        ).fetchone()
-    return row[0] if row else None
-
-
-def get_player_stats_for_date(game_date, conn=None):
-    if hasattr(game_date, "strftime"):
-        game_date = game_date.strftime("%Y-%m-%d")
-    with _db_session(conn) as c:
-        return pd.read_sql_query(
-            "SELECT * FROM player_game_stats WHERE game_date = ? ORDER BY player_name",
-            c,
-            params=(game_date,),
-        )
-
-
-# ============================================
-# Bet Outcome Tracking Functions
-# ============================================
 
 def save_bet_outcome(bet_data, conn=None):
     """Save a +EV bet for tracking, skipping duplicates placed within 24h."""
@@ -469,17 +331,6 @@ def get_pending_bets(conn=None):
         return pd.read_sql_query(
             "SELECT * FROM bet_outcomes WHERE resolved_at IS NULL ORDER BY placed_at DESC", c
         )
-
-
-def get_pending_bets_for_display(conn=None):
-    with _db_session(conn) as c:
-        df = pd.read_sql_query(
-            """SELECT bet_type, team_or_player, prediction, odds,
-                      model_prob, expected_value, placed_at, game_id
-               FROM bet_outcomes WHERE resolved_at IS NULL ORDER BY placed_at DESC""",
-            c,
-        )
-    return [] if df.empty else df.to_dict("records")
 
 
 def resolve_bet(bet_id, result, profit_loss, conn=None):
@@ -698,22 +549,16 @@ def get_game_result(game_id, conn=None):
         return dict(zip([d[0] for d in cur.description], row))
 
 
-# ============================================
-# User Bet Functions
-# ============================================
-
 def _query_sport(sport):
-    """Lowercased sport filter, or None when the caller wants every sport.
+    """SQL clause and params for a sport filter; ``('', [])`` means every sport.
 
     Whitespace is stripped. Non-strings are coerced. ``''`` and ``'all'`` mean
     no filter. An empty/whitespace value is not itself a sport key.
     """
-    if sport is None:
-        return None
-    key = str(sport).strip().lower()
+    key = "" if sport is None else str(sport).strip().lower()
     if key in ("", "all"):
-        return None
-    return key
+        return "", []
+    return " AND LOWER(COALESCE(sport, 'nba')) = ?", [key]
 
 
 def save_user_bet(bet_data, conn=None):
@@ -738,12 +583,7 @@ def save_user_bet(bet_data, conn=None):
 
 
 def get_user_bets(resolved=None, conn=None, sport=None):
-    sport_filter = ""
-    params = []
-    sport_key = _query_sport(sport)
-    if sport_key:
-        sport_filter = " AND LOWER(COALESCE(sport, 'nba')) = ?"
-        params.append(sport_key)
+    sport_filter, params = _query_sport(sport)
     if resolved is None:
         query = f"SELECT * FROM user_bets WHERE 1=1{sport_filter} ORDER BY placed_at DESC"
     elif resolved:
@@ -755,12 +595,7 @@ def get_user_bets(resolved=None, conn=None, sport=None):
 
 
 def get_user_performance(conn=None, sport=None):
-    sport_filter = ""
-    params = []
-    sport_key = _query_sport(sport)
-    if sport_key:
-        sport_filter = " AND LOWER(COALESCE(sport, 'nba')) = ?"
-        params.append(sport_key)
+    sport_filter, params = _query_sport(sport)
     with _db_session(conn) as c:
         row = c.execute(
             f"""SELECT COUNT(*),
@@ -800,12 +635,7 @@ def resolve_user_bet(bet_id, result, profit_loss, conn=None):
 
 
 def get_user_bets_for_chart(conn=None, sport=None):
-    sport_filter = ""
-    params = []
-    sport_key = _query_sport(sport)
-    if sport_key:
-        sport_filter = " AND LOWER(COALESCE(sport, 'nba')) = ?"
-        params.append(sport_key)
+    sport_filter, params = _query_sport(sport)
     with _db_session(conn) as c:
         return pd.read_sql_query(
             f"SELECT resolved_at, profit_loss, stake FROM user_bets WHERE resolved_at IS NOT NULL{sport_filter} ORDER BY resolved_at ASC",
@@ -813,10 +643,6 @@ def get_user_bets_for_chart(conn=None, sport=None):
             params=params,
         )
 
-
-# ============================================
-# Player Season Averages Functions
-# ============================================
 
 def save_player_season_average(player_data, conn=None):
     with _db_session(conn) as c:
@@ -844,19 +670,6 @@ def save_player_season_average(player_data, conn=None):
         c.commit()
 
 
-def get_player_season_average(player_name, season=NBA_CURRENT_SEASON_YEAR, conn=None):
-    with _db_session(conn) as c:
-        cur = c.execute(
-            """SELECT * FROM player_season_averages
-               WHERE player_name LIKE ? AND season = ? ORDER BY fetched_at DESC LIMIT 1""",
-            (f"%{player_name}%", season),
-        )
-        row = cur.fetchone()
-        if not row:
-            return None
-        return dict(zip([d[0] for d in cur.description], row))
-
-
 def get_cached_season_averages(season=NBA_CURRENT_SEASON_YEAR, max_age_hours=24, conn=None):
     with _db_session(conn) as c:
         return pd.read_sql_query(
@@ -864,15 +677,6 @@ def get_cached_season_averages(season=NBA_CURRENT_SEASON_YEAR, max_age_hours=24,
             c,
             params=(season, f"-{int(max_age_hours)} hours"),
         )
-
-
-def get_stale_player_ids(season=NBA_CURRENT_SEASON_YEAR, max_age_hours=24, conn=None):
-    with _db_session(conn) as c:
-        rows = c.execute(
-            "SELECT player_id, player_name FROM player_season_averages WHERE season = ? AND fetched_at <= datetime('now', ?)",
-            (season, f"-{int(max_age_hours)} hours"),
-        ).fetchall()
-    return [(r[0], r[1]) for r in rows]
 
 
 def get_recent_active_players_from_db(days=7, conn=None):

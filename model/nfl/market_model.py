@@ -32,12 +32,13 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 import config  # noqa: E402
-from model.nfl.feature_store import NFL_MARKET_RESIDUAL_FEATURES  # noqa: E402
+from model.nfl.feature_store import NFL_MARKET_RESIDUAL_FEATURES, _finite  # noqa: E402
 from model.nfl.key_numbers import DEFAULT_MARGIN_STD, DEFAULT_TOTAL_STD, devig_two_way  # noqa: E402
 from model.nfl.model_trainer import (  # noqa: E402
     STATE_VERSION,
     _design_matrix,
     _fit_scaled,
+    _logit as _clip_logit,
     _mae,
     _meta_float,
     _positive_proba,
@@ -52,34 +53,22 @@ from model.nfl.model_trainer import (  # noqa: E402
     season_recency_weights,
     week_grouped_walk_forward_splits,
 )
-from scipy.special import expit, logit  # noqa: E402
+from scipy.special import expit  # noqa: E402
 
 SPREAD_RIDGE_ALPHAS = (300.0, 800.0, 1500.0, 3000.0)
 SPREAD_CLIP = 3.5
 TOTAL_CLIP = 4.5
-ML_RESIDUAL_C = (0.005, 0.02, 0.08)  # legacy (pre offset-logistic artifacts)
 # L2 strengths for the offset-conditioned moneyline residual. ``inf`` = pure
 # de-vigged market (w0 = 0, w_resid = 0) and is the conservative default.
 ML_RESIDUAL_LAMBDAS = (25.0, 100.0, 400.0, 1600.0, float("inf"))
-ML_ALPHAS = tuple(float(v) for v in np.linspace(0.0, 1.0, 11))
-ML_BETAS = (0.0, 0.05, 0.10, 0.20)
 RESIDUAL_LOGIT_CAP = 0.35
 STD_FLOOR = 8.0
 
 
 def coerce_american(value, default=None):
     """Return a finite American price, or ``default`` when the value is unusable."""
-    try:
-        odds = float(value)
-    except (TypeError, ValueError):
-        return default
-    if not math.isfinite(odds) or abs(odds) < 100:
-        return default
-    return float(odds)
-
-
-def _clip_logit(p):
-    return logit(np.clip(np.asarray(p, dtype=float), 1e-4, 1.0 - 1e-4))
+    odds = _finite(value)
+    return default if odds is None or abs(odds) < 100 else odds
 
 
 def _blend_probs(p_model, p_market, p_resid, alpha, beta):
@@ -90,39 +79,13 @@ def _blend_probs(p_model, p_market, p_resid, alpha, beta):
 
 
 def _extract_oof(oof_signal_a, n_rows):
-    payload = {}
-    frame = None
-    if isinstance(oof_signal_a, pd.DataFrame):
-        frame = oof_signal_a
-        payload = dict(getattr(oof_signal_a, "attrs", {}) or {})
-    elif isinstance(oof_signal_a, dict):
-        payload = oof_signal_a
-        if isinstance(oof_signal_a.get("oof"), pd.DataFrame):
-            frame = oof_signal_a["oof"]
-    else:
-        raise TypeError("oof_signal_a must be the dict returned by NFLSignalATrainer.fit or a DataFrame")
-
-    def column(name):
-        if frame is not None and name in frame.columns:
-            return pd.to_numeric(frame[name], errors="coerce").to_numpy(dtype=float)
-        if name in payload:
-            return np.asarray(payload[name], dtype=float)
-        return np.full(n_rows, np.nan)
-
-    pred_margin = column("pred_margin")
-    pred_total = column("pred_total")
-    home_win = column("home_win_prob")
-    if len(pred_margin) != n_rows or len(pred_total) != n_rows or len(home_win) != n_rows:
+    out = {name: np.asarray(oof_signal_a[name], dtype=float)
+           for name in ("pred_margin", "pred_total", "home_win_prob")}
+    if any(len(values) != n_rows for values in out.values()):
         raise ValueError("Signal A out-of-fold predictions must align row-for-row with X_df")
-    return {
-        "pred_margin": pred_margin,
-        "pred_total": pred_total,
-        "home_win_prob": home_win,
-        "margin_std": payload.get("margin_std"),
-        "total_std": payload.get("total_std"),
-        "margin_key_weights": payload.get("margin_key_weights") or {},
-        "total_key_weights": payload.get("total_key_weights") or {},
-    }
+    for name in ("margin_key_weights", "total_key_weights"):
+        out[name] = oof_signal_a[name]
+    return out
 
 
 def _best_alpha(cache, market, actual, clip, fold_ids):
@@ -206,12 +169,8 @@ class NFLSignalBTrainer:
         if len(splits) < 2:
             raise RuntimeError("Need at least two week-grouped folds to train Signal B")
         x_resid = _design_matrix(x_df, self.residual_columns)
-        self.margin_key_weights = {
-            int(float(k)): float(v) for k, v in dict(oof.get("margin_key_weights") or {}).items()
-        }
-        self.total_key_weights = {
-            int(float(k)): float(v) for k, v in dict(oof.get("total_key_weights") or {}).items()
-        }
+        self.margin_key_weights = _weight_dict(oof["margin_key_weights"])
+        self.total_key_weights = _weight_dict(oof["total_key_weights"])
 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", ConvergenceWarning)
@@ -489,22 +448,15 @@ class NFLSignalBTrainer:
         signal = signal_a_pred or {}
         odds = odds_dict or {}
 
-        def _num(value, default):
-            try:
-                out = float(default if value is None else value)
-            except (TypeError, ValueError):
-                out = float(default)
-            return out if math.isfinite(out) else float(default)
-
-        home = _num(signal.get("home_win_prob"), 0.5)
+        home = _finite(signal.get("home_win_prob"), 0.5)
         home = float(np.clip(home, 1e-4, 1.0 - 1e-4))
         result = {
-            "pred_margin": _num(signal.get("pred_margin"), 0.0),
-            "pred_total": _num(signal.get("pred_total"), 44.0),
+            "pred_margin": _finite(signal.get("pred_margin"), 0.0),
+            "pred_total": _finite(signal.get("pred_total"), 44.0),
             "home_win_prob": home,
             "away_win_prob": float(1.0 - home),
-            "margin_std": _num(signal.get("margin_std"), DEFAULT_MARGIN_STD),
-            "total_std": _num(signal.get("total_std"), DEFAULT_TOTAL_STD),
+            "margin_std": _finite(signal.get("margin_std"), DEFAULT_MARGIN_STD),
+            "total_std": _finite(signal.get("total_std"), DEFAULT_TOTAL_STD),
             "margin_key_weights": signal.get("margin_key_weights") or dict(self.margin_key_weights),
             "total_key_weights": signal.get("total_key_weights") or dict(self.total_key_weights),
             "anchored_spread": False,
@@ -512,7 +464,7 @@ class NFLSignalBTrainer:
             "anchored_moneyline": False,
         }
         features = features_dict or {}
-        spread = _finite_or_none(odds.get("spread_line"))
+        spread = _finite(odds.get("spread_line"))
         if self.spread_model is not None and spread is not None:
             mkt_margin = -float(spread)
             edge = result["pred_margin"] - mkt_margin
@@ -521,7 +473,7 @@ class NFLSignalBTrainer:
             result["margin_std"] = float(self.spread_std)
             result["margin_key_weights"] = dict(self.margin_key_weights) or signal.get("margin_key_weights") or {}
             result["anchored_spread"] = True
-        total_line = _finite_or_none(odds.get("total_line"))
+        total_line = _finite(odds.get("total_line"))
         if self.total_model is not None and total_line is not None:
             edge = result["pred_total"] - float(total_line)
             resid = float(_predict_scaled(self.total_model, _edge_row(features, self.residual_columns, edge))[0])
@@ -630,24 +582,6 @@ class NFLSignalBTrainer:
             )
         model.is_trained = True
         return model
-
-
-def _residual_std(actual, predicted, default=DEFAULT_MARGIN_STD):
-    mask = np.isfinite(actual) & np.isfinite(predicted)
-    if int(mask.sum()) < 3:
-        return float(default)
-    sigma = float(np.std(np.asarray(actual)[mask] - np.asarray(predicted)[mask], ddof=1))
-    if not math.isfinite(sigma):
-        return float(default)
-    return float(max(sigma, STD_FLOOR))
-
-
-def _finite_or_none(value):
-    try:
-        out = float(value)
-    except (TypeError, ValueError):
-        return None
-    return out if math.isfinite(out) else None
 
 
 def _edge_row(features, columns, edge):

@@ -5,24 +5,21 @@ ladder grouping, the honest two-tier card, shared-ledger logging, and
 automated ESPN boxscore settlement (direct grading, weekly-card wiring,
 and standalone ``user_bets`` settlement) including DNP voids, active
 zero-yard players via DB snaps, manual-bet parsing, and bidirectional
-cross-sport isolation. One live read-only smoke test (Week 14 event
-401873109) skips when the feed/models are unavailable.
+cross-sport isolation.
 """
 
 import contextlib
-import hashlib
 import io
 import json
 import os
 import sqlite3
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 import pandas as pd
 
-import config
 from model import account, outcome_tracker
 from model.daily_card import american_to_decimal
 from model.database import create_tables
@@ -54,9 +51,6 @@ DATE = "2026-12-14"
 CAL = "CALIBRATED / INFORMATIONAL-ONLY"
 
 
-# ---------------------------------------------------------------------------
-# Factories
-# ---------------------------------------------------------------------------
 def _scored_row(**overrides):
     row = {
         "game_id": GAME,
@@ -254,9 +248,6 @@ def _prop_bet(**overrides):
     return bet
 
 
-# ---------------------------------------------------------------------------
-# Ladders
-# ---------------------------------------------------------------------------
 class LadderTests(unittest.TestCase):
     def test_grouping_ascending_main_best_priced_and_sweet_spot(self):
         rows = [
@@ -340,9 +331,6 @@ class LadderTests(unittest.TestCase):
         self.assertEqual(main["best_under_price"], -110.0)
 
 
-# ---------------------------------------------------------------------------
-# Card assembly
-# ---------------------------------------------------------------------------
 class AssembleTests(unittest.TestCase):
     def test_informational_card_has_no_actionable_stake(self):
         rows = [
@@ -485,9 +473,6 @@ class AssembleTests(unittest.TestCase):
             self.assertFalse(any(n.endswith(".tmp") for n in os.listdir(tmp)))
 
 
-# ---------------------------------------------------------------------------
-# Ledger logging
-# ---------------------------------------------------------------------------
 class LedgerTests(unittest.TestCase):
     def test_build_record_is_canonical_and_deterministic(self):
         row = _scored_row()
@@ -543,9 +528,6 @@ class LedgerTests(unittest.TestCase):
                 conn.close()
 
 
-# ---------------------------------------------------------------------------
-# Slate scoring (mocked predictor / feeds)
-# ---------------------------------------------------------------------------
 class ScoreSlateTests(unittest.TestCase):
     def _fake_predict(self, captured):
         def fake(props_df, game_meta_by_id=None, injuries_by_team=None,
@@ -657,9 +639,6 @@ class ScoreSlateTests(unittest.TestCase):
         self.assertEqual(scored["injuries"], {})
 
 
-# ---------------------------------------------------------------------------
-# Settlement: direct grading
-# ---------------------------------------------------------------------------
 class GradePropTests(unittest.TestCase):
     def _scores(self, completed=True, game_id=GAME, espn=ESPN1):
         return pd.DataFrame([_score_row(game_id=game_id, espn=espn, completed=completed)])
@@ -759,33 +738,26 @@ class GradePropTests(unittest.TestCase):
         stats = _stats(passing_yards=260, passing_tds=2, anytime_tds=0)
         box = {ESPN1: _lookup(stats)}
 
-        manual = _prop_bet()
-        for field in ("side", "line", "prop_type", "player_name", "player_id",
-                      "espn_player_id", "display_line", "prediction", "pick_type"):
-            manual.pop(field, None)
-        manual["selection"] = "Alpha Receiver Over 224.5 Passing Yards"
-        manual["team_or_player"] = "Alpha Receiver"
+        def manual_bet(selection):
+            manual = _prop_bet()
+            for field in ("side", "line", "prop_type", "player_name", "player_id",
+                          "espn_player_id", "display_line", "prediction", "pick_type"):
+                manual.pop(field, None)
+            manual["selection"] = selection
+            return manual
+
+        manual = manual_bet("Alpha Receiver Over 224.5 Passing Yards")
         graded = grade_nfl_prop(manual, self._scores(), box)
         self.assertEqual(graded["status"], "WIN")
         self.assertEqual(graded["meta"]["prop_type"], "Passing Yards")
 
-        milestone = _prop_bet()
-        for field in ("side", "line", "prop_type", "player_name", "player_id",
-                      "espn_player_id", "display_line", "prediction", "pick_type"):
-            milestone.pop(field, None)
-        milestone["selection"] = "Alpha Receiver 260+ Passing Yards"
-        milestone["team_or_player"] = "Alpha Receiver"
+        milestone = manual_bet("Alpha Receiver 260+ Passing Yards")
         graded_m = grade_nfl_prop(milestone, self._scores(), box)
         self.assertEqual(graded_m["meta"]["line"], 259.5)
         self.assertEqual(graded_m["meta"]["side"], "over")
         self.assertEqual(graded_m["status"], "WIN")
 
-        anytime = _prop_bet()
-        for field in ("side", "line", "prop_type", "player_name", "player_id",
-                      "espn_player_id", "display_line", "prediction", "pick_type"):
-            anytime.pop(field, None)
-        anytime["selection"] = "Alpha Receiver Anytime TD"
-        anytime["team_or_player"] = "Alpha Receiver"
+        anytime = manual_bet("Alpha Receiver Anytime TD")
         graded_a = grade_nfl_prop(anytime, self._scores(), box)
         self.assertEqual(graded_a["meta"]["prop_type"], "Anytime TD")
         self.assertEqual(graded_a["meta"]["line"], 0.5)
@@ -795,11 +767,8 @@ class GradePropTests(unittest.TestCase):
         self.assertEqual(grade_nfl_prop(shorthand, self._scores(), box)["status"], "WIN")
 
 
-# ---------------------------------------------------------------------------
-# Settlement: weekly-card wiring
-# ---------------------------------------------------------------------------
 class WeeklySettlementTests(unittest.TestCase):
-    def _run_weekly(self, bets, scores, boxscores, tmp, extra_kwargs=None):
+    def _run_weekly(self, bets, scores, boxscores, tmp):
         ledger_path = os.path.join(tmp, "bet_tracker.json")
         account_path = os.path.join(tmp, "account.json")
         conn = sqlite3.connect(os.path.join(tmp, "bets.db"))
@@ -819,8 +788,6 @@ class WeeklySettlementTests(unittest.TestCase):
                       account_path=account_path, verbose=False)
         if boxscores is not None:
             kwargs["boxscores_by_event"] = boxscores
-        if extra_kwargs:
-            kwargs.update(extra_kwargs)
         summary = weekly_card.settle_nfl_pending_bets(**kwargs)
         with open(ledger_path) as handle:
             graded = {b["bet_id"]: b for b in json.load(handle)["bets"]}
@@ -905,9 +872,6 @@ class WeeklySettlementTests(unittest.TestCase):
                 conn.close()
 
 
-# ---------------------------------------------------------------------------
-# Settlement: standalone user_bets + cross-sport isolation
-# ---------------------------------------------------------------------------
 class SettleUserBetsTests(unittest.TestCase):
     def test_settle_nfl_user_bets_only_touches_nfl_rows(self):
         alpha = _lookup(_stats(passing_yards=260, passing_tds=2))
@@ -1041,74 +1005,6 @@ class CliTests(unittest.TestCase):
         settle_mock.assert_called_once_with(verbose=False, include_manual=True)
         score_mock.assert_not_called()
         self.assertIn("Settled 1 NFL", out.getvalue())
-
-
-# ---------------------------------------------------------------------------
-# Live read-only smoke test (skips when feed/models unavailable)
-# ---------------------------------------------------------------------------
-def _sha256(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-class LiveSmokeTests(unittest.TestCase):
-    def test_week14_event_prop_card_read_only(self):
-        from model.nfl.espn_props import fetch_espn_nfl_props
-
-        db_path = "data/nfl_model.db"
-        if not os.path.exists(db_path):
-            self.skipTest("production NFL DB not present")
-        watched = [
-            "data/account.json", "data/bet_tracker.json", "data/betting_model.db",
-            "data/dashboard_prefs.json", "data/nfl_model.db",
-            "data/models/nfl/nfl_signal_a.joblib", "data/models/nfl/nfl_signal_b.joblib",
-            "data/models/nfl/props/prop_models.joblib",
-        ]
-        before = {p: _sha256(p) for p in watched if os.path.exists(p)}
-        try:
-            props_df, _label = fetch_espn_nfl_props(
-                event_ids=["401873109"], save_snapshots=False, db_path=db_path)
-        except Exception as exc:
-            self.skipTest(f"live ESPN props fetch unavailable: {exc}")
-        if props_df is None or len(props_df) == 0:
-            self.skipTest("no live props returned for event 401873109")
-        if "espn_event_id" in props_df.columns:
-            subset = props_df[props_df["espn_event_id"].astype(str) == "401873109"]
-            if len(subset):
-                props_df = subset.reset_index(drop=True)
-        commences = [str(c) for c in props_df.get("commence_time", []) if c]
-        if not commences:
-            self.skipTest("event 401873109 has no commence_time in feed")
-        try:
-            commence_dt = datetime.fromisoformat(commences[0].replace("Z", "+00:00"))
-        except ValueError:
-            self.skipTest("unparseable commence_time in feed")
-        if commence_dt.tzinfo is None:
-            commence_dt = commence_dt.replace(tzinfo=timezone.utc)
-        before_kickoff = commence_dt - timedelta(days=1)
-
-        try:
-            scored = score_nfl_props_slate(
-                season=2026, week=14, props_df=props_df, odds_df=pd.DataFrame(),
-                injuries_by_team={}, weather_by_game={},
-                save_snapshots=False, db_path=db_path, now=before_kickoff,
-            )
-        except FileNotFoundError:
-            self.skipTest("production prop models not trained yet")
-        card = assemble_nfl_prop_card(scored, bankroll=100.0)
-        self.assertEqual(card["actionable_picks"], [])
-        self.assertEqual(card["total_recommended_stake"], 0.0)
-        self.assertTrue(card["ladders"])
-        self.assertTrue(card["priced_leans"])
-        self.assertTrue(card["fair_odds_shopping"])
-        text = render_nfl_prop_card_markdown(card)
-        self.assertIn("NFL Prop Card", text)
-        self.assertIn("INFORMATIONAL-ONLY", text)
-        after = {p: _sha256(p) for p in before}
-        self.assertEqual(before, after)
 
 
 if __name__ == "__main__":
