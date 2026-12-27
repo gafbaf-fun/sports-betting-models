@@ -210,13 +210,13 @@ class TestNbaCommonModelFiles(unittest.TestCase):
     def test_lists_team_and_prop_files(self):
         files = set(nba_common_model_files())
         for name in [
-            "team_winner_model.pkl", "team_margin_model.pkl", "team_scaler.pkl",
+            "team_winner_model.pkl", "team_margin_model.pkl",
             "team_feature_columns.pkl", "team_model_metadata.pkl",
             "player_minutes_model.pkl", "player_model_metadata.pkl",
-            "player_points_model.pkl", "player_points_scaler.pkl", "player_points_features.pkl",
-            "player_rebounds_model.pkl", "player_rebounds_scaler.pkl", "player_rebounds_features.pkl",
-            "player_assists_model.pkl", "player_assists_scaler.pkl", "player_assists_features.pkl",
-            "player_3pointers_model.pkl", "player_3pointers_scaler.pkl", "player_3pointers_features.pkl",
+            "player_points_model.pkl", "player_points_features.pkl",
+            "player_rebounds_model.pkl", "player_rebounds_features.pkl",
+            "player_assists_model.pkl", "player_assists_features.pkl",
+            "player_3pointers_model.pkl", "player_3pointers_features.pkl",
         ]:
             self.assertIn(name, files)
         # calibrator is optional (only written when a calibrator exists)

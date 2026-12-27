@@ -228,17 +228,12 @@ class TeamBetModelTrainer:
 
         # Margin ensemble components
         self.margin_ridge_alpha = 500.0
-        self.margin_huber_alpha = 100.0
         self.margin_ridge = None
-        self.margin_huber = None
-        self.margin_weights = np.array([0.50, 0.35, 0.15])  # [Ridge, Huber, EloMargin]
+        self.margin_weights = np.array([0.50, 0.0, 0.15])  # [Ridge, unused, EloMargin]
         self.margin_scale = 1.0
         self.margin_intercept = 0.0
         self.margin_residual_std = 15.0
         self._oof_winner_state = None
-
-        # Backward-compatible attributes
-        self.scaler = StandardScaler()
 
         # Walk-forward metrics
         self.cv_accuracy = 0.0
@@ -472,7 +467,6 @@ class TeamBetModelTrainer:
         bm_all = logit(np.clip(X["elo_win_prob"].to_numpy(), 0.02, 0.98))
         self.winner_lr = self._make_lr().fit(X[core], y)
         self.winner_xgb = self._make_xgb_cls().fit(X[core], y, base_margin=bm_all)
-        self.scaler.fit(X[core])
 
         # Feature importance from standardized LR coefficients + XGB importances
         lr_imp = np.abs(self.winner_lr.named_steps["lr"].coef_[0])
@@ -539,7 +533,7 @@ class TeamBetModelTrainer:
         self.cv_margin_rmse = float(root_mean_squared_error(ym_eval, pm_eval))
         self.cv_margin_mae = float(mean_absolute_error(ym_eval, pm_eval))
 
-        print(f"  Margin weights [Ridge_Winsorized, Huber(dropped), EloMargin]: {np.round(self.margin_weights, 3).tolist()}")
+        print(f"  Margin weights [Ridge_Winsorized, unused, EloMargin]: {np.round(self.margin_weights, 3).tolist()}")
         print(
             f"  Nested Walk-Forward OOF Margin (n={len(ym_eval)}): "
             f"RMSE={self.cv_margin_rmse:.2f} | MAE={self.cv_margin_mae:.2f} | "
@@ -573,7 +567,6 @@ class TeamBetModelTrainer:
         # Fit final models on full dataset (winsorized targets for Ridge)
         y_win_all = np.clip(y_margin, -MARGIN_WINSORIZE_CAP, MARGIN_WINSORIZE_CAP)
         self.margin_ridge = self._make_ridge().fit(X[core], y_win_all)
-        self.margin_huber = self.margin_ridge
         self.is_trained = True
 
     def _predict_winner_from_features(self, features_dict):
@@ -595,7 +588,7 @@ class TeamBetModelTrainer:
         win_p = float(np.clip(raw_p, 0.04, 0.96))
 
         # Blend with unbiased margin-implied win probability to keep ML and Spread consistent
-        if self.margin_ridge is not None and self.margin_huber is not None:
+        if self.margin_ridge is not None:
             exp_m = self.predict_margin(matchup_features=features_dict)
             if exp_m is not None:
                 std = max(float(self.margin_residual_std), 8.0)
@@ -640,7 +633,7 @@ class TeamBetModelTrainer:
 
     def predict_margin(self, home_stats=None, away_stats=None, matchup_features=None):
         """Predict expected home point margin (home_score - away_score)."""
-        if not self.is_trained or self.margin_ridge is None or self.margin_huber is None:
+        if not self.is_trained or self.margin_ridge is None:
             return None
         if matchup_features is None:
             return None
@@ -648,13 +641,7 @@ class TeamBetModelTrainer:
         X_df = pd.DataFrame([{c: float(matchup_features.get(c, 0.0)) for c in core}])[core]
         elo_m = float(matchup_features.get("elo_expected_margin", 0.0))
         p_r = float(self.margin_ridge.predict(X_df)[0])
-        p_h = float(self.margin_huber.predict(X_df)[0])
-        raw_m = float(
-            self.margin_weights[0] * p_r
-            + self.margin_weights[1] * p_h
-            + self.margin_weights[2] * elo_m
-        )
-        return raw_m
+        return float(self.margin_weights[0] * p_r + self.margin_weights[2] * elo_m)
 
     def predict_spread_cover(self, spread_point, matchup_features):
         """Predict spread cover probability using trained margin ensemble + calibrated OOF residual std."""
@@ -696,18 +683,15 @@ class TeamBetModelTrainer:
         margin_bundle = {
             "version": 2,
             "margin_ridge": self.margin_ridge,
-            "margin_huber": self.margin_huber,
             "margin_weights": self.margin_weights,
             "margin_scale": self.margin_scale,
             "margin_intercept": self.margin_intercept,
             "margin_residual_std": self.margin_residual_std,
             "core_features": self.core_features,
             "margin_ridge_alpha": self.margin_ridge_alpha,
-            "margin_huber_alpha": self.margin_huber_alpha,
         }
         joblib.dump(winner_bundle, os.path.join(path, "team_winner_model.pkl"))
         joblib.dump(margin_bundle, os.path.join(path, "team_margin_model.pkl"))
-        joblib.dump(self.scaler, os.path.join(path, "team_scaler.pkl"))
         joblib.dump(self.feature_columns, os.path.join(path, "team_feature_columns.pkl"))
         if self.calibrator is not None:
             joblib.dump(self.calibrator, os.path.join(path, "team_calibrator.pkl"))
@@ -734,7 +718,6 @@ class TeamBetModelTrainer:
         try:
             wb = joblib.load(os.path.join(path, "team_winner_model.pkl"))
             mb = joblib.load(os.path.join(path, "team_margin_model.pkl"))
-            self.scaler = joblib.load(os.path.join(path, "team_scaler.pkl"))
             self.feature_columns = joblib.load(os.path.join(path, "team_feature_columns.pkl"))
             meta = joblib.load(os.path.join(path, "team_model_metadata.pkl"))
 
@@ -749,7 +732,6 @@ class TeamBetModelTrainer:
 
             if isinstance(mb, dict) and mb.get("version") == 2:
                 self.margin_ridge = mb["margin_ridge"]
-                self.margin_huber = mb["margin_huber"]
                 self.margin_weights = np.asarray(mb["margin_weights"], dtype=float)
                 self.margin_scale = float(mb.get("margin_scale", 1.0))
                 self.margin_intercept = float(mb.get("margin_intercept", 0.0))
@@ -797,7 +779,6 @@ class PlayerPropModelTrainer:
         self.minutes_cv_mae = 0.0
 
         self.models = {}            # prop_type -> bundle dict
-        self.scalers = {}           # backward compatibility
         self.feature_columns = {}
         self.cv_scores = {}         # prop_type -> OOF MAE
         self.cv_rmse = {}           # prop_type -> OOF RMSE
@@ -1125,7 +1106,6 @@ class PlayerPropModelTrainer:
             "ou_calibrator": ou_cal,
             "hparams": self.prop_hparams[prop_type],
         }
-        self.scalers[prop_type] = StandardScaler().fit(X_full_aug)
         self.feature_importance[prop_type] = sorted(
             [(c, float(v)) for c, v in zip(self.feature_columns[prop_type], x_full.feature_importances_)],
             key=lambda x: x[1],
@@ -1222,7 +1202,6 @@ class PlayerPropModelTrainer:
             if self.is_trained.get(pt, False):
                 prefix = pt.lower().replace("-", "")
                 joblib.dump(self.models[pt], os.path.join(path, f"player_{prefix}_model.pkl"))
-                joblib.dump(self.scalers[pt], os.path.join(path, f"player_{prefix}_scaler.pkl"))
                 joblib.dump(self.feature_columns[pt], os.path.join(path, f"player_{prefix}_features.pkl"))
 
         joblib.dump({
@@ -1268,33 +1247,8 @@ class PlayerPropModelTrainer:
                 if self.is_trained.get(pt, False):
                     prefix = pt.lower().replace("-", "")
                     self.models[pt] = joblib.load(os.path.join(path, f"player_{prefix}_model.pkl"))
-                    self.scalers[pt] = joblib.load(os.path.join(path, f"player_{prefix}_scaler.pkl"))
                     self.feature_columns[pt] = joblib.load(os.path.join(path, f"player_{prefix}_features.pkl"))
             return True
         except Exception as e:
             print(f"Could not load player prop models: {e}")
             return False
-
-
-def run_training_cycle(days_of_data=200, refresh_player_cache=True, tune=False):
-    """Run periodic player cache refresh + full date-aligned model retraining."""
-    from model.balldontlie_data import refresh_player_cache_from_recent_games
-    from model.train_models import run_training
-
-    if refresh_player_cache:
-        try:
-            updated = refresh_player_cache_from_recent_games(days=min(days_of_data, 7), force_refresh=True)
-            print(f"Updated {updated} player season averages")
-        except Exception as e:
-            print(f"Player cache refresh skipped: {e}")
-    return run_training(days_back=days_of_data, use_cache=True, tune=tune)
-
-
-if __name__ == "__main__":
-    import argparse
-    parser = argparse.ArgumentParser(description="Run NBA betting model training cycle")
-    parser.add_argument("--days", type=int, default=200, help="Days of historical data (default: 200)")
-    parser.add_argument("--no-cache-refresh", action="store_true", help="Skip refreshing player cache")
-    parser.add_argument("--tune", action="store_true", help="Run walk-forward hyperparameter tuning")
-    args = parser.parse_args()
-    run_training_cycle(days_of_data=args.days, refresh_player_cache=not args.no_cache_refresh, tune=args.tune)

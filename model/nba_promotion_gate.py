@@ -125,7 +125,6 @@ def nba_common_model_files():
     files = [
         "team_winner_model.pkl",
         "team_margin_model.pkl",
-        "team_scaler.pkl",
         "team_feature_columns.pkl",
         "team_calibrator.pkl",
         "team_model_metadata.pkl",
@@ -135,7 +134,6 @@ def nba_common_model_files():
     for pt in PlayerPropModelTrainer.PROP_TYPES:
         prefix = pt.lower().replace("-", "")
         files.append(f"player_{prefix}_model.pkl")
-        files.append(f"player_{prefix}_scaler.pkl")
         files.append(f"player_{prefix}_features.pkl")
     return files
 
@@ -496,7 +494,6 @@ _TEAM_PARAM_ATTRS = (
     "winner_lr_params",
     "winner_xgb_params",
     "margin_ridge_alpha",
-    "margin_huber_alpha",
     "core_features",
 )
 

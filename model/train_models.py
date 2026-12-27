@@ -135,24 +135,7 @@ def backup_existing_models(models_dir=MODELS_DIR, backup_dir=MODELS_BACKUP_DIR,
 
 def _has_nba_incumbent(models_dir):
     """Return True when any canonical NBA common model file exists."""
-    if not models_dir or not os.path.isdir(models_dir):
-        return False
-    try:
-        names = list(nba_common_model_files())
-    except Exception:
-        names = [
-            "team_winner_model.pkl", "team_margin_model.pkl", "team_scaler.pkl",
-            "team_feature_columns.pkl", "team_calibrator.pkl", "team_model_metadata.pkl",
-            "player_minutes_model.pkl", "player_model_metadata.pkl",
-        ]
-        for pt in ("Points", "Rebounds", "Assists", "3-Pointers"):
-            prefix = pt.lower().replace("-", "")
-            names += [
-                f"player_{prefix}_model.pkl",
-                f"player_{prefix}_scaler.pkl",
-                f"player_{prefix}_features.pkl",
-            ]
-    return any(os.path.exists(os.path.join(models_dir, name)) for name in names)
+    return any(os.path.exists(os.path.join(models_dir, name)) for name in nba_common_model_files())
 
 
 def _numeric(value):
@@ -160,6 +143,10 @@ def _numeric(value):
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+_TEAM_CV_KEYS = ("cv_accuracy", "cv_brier", "cv_log_loss", "cv_ece",
+                 "cv_margin_rmse", "cv_margin_mae", "margin_residual_std")
 
 
 def _fmt_metric(value, digits=4):
@@ -177,29 +164,6 @@ def _team_cv_text(cv, skip_missing=False):
 
 def _games_date_range(games_df):
     return str(games_df["game_date"].min())[:10], str(games_df["game_date"].max())[:10]
-
-
-def _is_technical_gate_failure(gate_result):
-    """True when a gate/training result denotes a technical failure.
-
-    Clean gate verdicts (promote / rejected on metrics / insufficient new
-    data / no incumbent) are not technical errors; failures the gate was
-    unable to complete (its ``... failed: ...`` reasons) are.
-    """
-    if not isinstance(gate_result, dict):
-        return True
-    if gate_result.get("technical_error"):
-        return True
-    if str(gate_result.get("decision") or "").lower() in ("error", "publish_failed"):
-        return True
-    reasons = gate_result.get("reasons") or gate_result.get("errors") or []
-    if isinstance(reasons, str):
-        reasons = [reasons]
-    for reason in reasons or []:
-        text = str(reason).lower()
-        if "failed" in text or "exception" in text or "traceback" in text:
-            return True
-    return False
 
 
 def _report_promotion_outcome(gate_result, models_dir=None, games_df=None,
@@ -267,8 +231,7 @@ def _report_promotion_outcome(gate_result, models_dir=None, games_df=None,
     cv = dict(cv_metrics or {})
     if models_dir:
         meta = _load_meta(os.path.join(models_dir, "team_model_metadata.pkl")) or {}
-        for key in ("cv_accuracy", "cv_brier", "cv_log_loss", "cv_ece",
-                    "cv_margin_rmse", "cv_margin_mae", "margin_residual_std"):
+        for key in _TEAM_CV_KEYS:
             if key not in cv and meta.get(key) is not None:
                 cv[key] = meta.get(key)
     if cv:
@@ -305,63 +268,16 @@ def _record_promotion_training(cv_accuracy, training_samples, days_back, mode,
         print(f"Warning: NBA models published but training history could not be recorded: {exc}")
 
 
+def _team_result(cv, importance, samples):
+    return {**cv, "feature_importance": list(importance)[:10], "samples": samples, "trained": True, "cv": cv}
+
+
 def _promoted_team_model_result(models_dir, gate_result, games_df):
     meta = _load_meta(os.path.join(models_dir, "team_model_metadata.pkl")) or {}
-    cv_accuracy = _numeric(meta.get("cv_accuracy"))
-    if cv_accuracy is None and isinstance(gate_result, dict):
-        gate_cv = gate_result.get("cv") if isinstance(gate_result.get("cv"), dict) else {}
-        cand_cv = gate_cv.get("candidate") if isinstance(gate_cv.get("candidate"), dict) else {}
-        cand_team_cv = cand_cv.get("team") if isinstance(cand_cv.get("team"), dict) else cand_cv
-        cv_accuracy = _numeric(cand_team_cv.get("cv_accuracy"))
-    if cv_accuracy is None and isinstance(gate_result, dict):
-        cv_accuracy = _numeric(gate_result.get("cv_accuracy"))
-    if cv_accuracy is None:
-        cv_accuracy = 0.0
-    samples = 0
-    try:
-        if games_df is not None:
-            samples = len(games_df)
-    except Exception:
-        samples = 0
-    if not samples and isinstance(gate_result, dict):
-        holdout = gate_result.get("holdout") or {}
-        if isinstance(holdout, dict):
-            samples = int(_numeric(holdout.get("team_rows")) or 0)
-    metrics = {}
-    if isinstance(gate_result, dict) and isinstance(gate_result.get("metrics"), dict):
-        metrics = gate_result["metrics"].get("candidate") or {}
-    try:
-        importance = list(meta.get("feature_importance") or [])[:10]
-    except Exception:
-        importance = []
-    cv = {
-        key: meta.get(key)
-        for key in ("cv_accuracy", "cv_brier", "cv_log_loss", "cv_ece",
-                    "cv_margin_rmse", "cv_margin_mae", "margin_residual_std")
-        if meta.get(key) is not None
-    }
-    if isinstance(gate_result, dict) and isinstance(gate_result.get("cv"), dict):
-        cand_cv = gate_result["cv"].get("candidate") or {}
-        if isinstance(cand_cv, dict):
-            cand_team_cv = cand_cv.get("team") if isinstance(cand_cv.get("team"), dict) else cand_cv
-            for key in ("cv_brier", "cv_log_loss", "cv_ece",
-                        "cv_margin_rmse", "cv_margin_mae", "margin_residual_std"):
-                if cv.get(key) is None and cand_team_cv.get(key) is not None:
-                    cv[key] = cand_team_cv.get(key)
-    cv["cv_accuracy"] = cv_accuracy
+    cv = {key: meta.get(key) for key in _TEAM_CV_KEYS}
     return {
-        "cv_accuracy": cv_accuracy,
-        "cv_brier": cv.get("cv_brier"),
-        "cv_log_loss": cv.get("cv_log_loss"),
-        "cv_ece": cv.get("cv_ece"),
-        "cv_margin_rmse": cv.get("cv_margin_rmse"),
-        "cv_margin_mae": cv.get("cv_margin_mae"),
-        "margin_residual_std": cv.get("margin_residual_std"),
-        "feature_importance": importance,
-        "samples": samples,
-        "trained": True,
-        "cv": cv,
-        "holdout_metrics": metrics,
+        **_team_result(cv, meta.get("feature_importance") or [], len(games_df)),
+        "holdout_metrics": (gate_result.get("metrics") or {}).get("candidate") or {},
     }
 
 
@@ -376,36 +292,6 @@ def _promoted_player_model_result(models_dir, gate_result):
         "feature_importance": meta.get("feature_importance") or {},
         "trained": True,
         "holdout_metrics": candidate.get("props") or {},
-    }
-
-
-def _bootstrap_team_result(team_trainer, samples):
-    try:
-        importance = list(getattr(team_trainer, "feature_importance", []) or [])[:10]
-    except Exception:
-        importance = []
-    cv_accuracy = _numeric(getattr(team_trainer, "cv_accuracy", None))
-    cv = {
-        "cv_accuracy": cv_accuracy if cv_accuracy is not None else 0.0,
-        "cv_brier": getattr(team_trainer, "cv_brier", None),
-        "cv_log_loss": getattr(team_trainer, "cv_log_loss", None),
-        "cv_ece": getattr(team_trainer, "cv_ece", None),
-        "cv_margin_rmse": getattr(team_trainer, "cv_margin_rmse", None),
-        "cv_margin_mae": getattr(team_trainer, "cv_margin_mae", None),
-        "margin_residual_std": getattr(team_trainer, "margin_residual_std", None),
-    }
-    return {
-        "cv_accuracy": cv["cv_accuracy"],
-        "cv_brier": cv["cv_brier"],
-        "cv_log_loss": cv["cv_log_loss"],
-        "cv_ece": cv["cv_ece"],
-        "cv_margin_rmse": cv["cv_margin_rmse"],
-        "cv_margin_mae": cv["cv_margin_mae"],
-        "margin_residual_std": cv["margin_residual_std"],
-        "feature_importance": importance,
-        "samples": samples,
-        "trained": True,
-        "cv": cv,
     }
 
 
@@ -484,7 +370,8 @@ def _bootstrap_initial_models(games_df, box_scores_df, models_dir, tune=False, v
             publish_nba_models(staging_dir, models_dir)
         return (
             True,
-            _bootstrap_team_result(team_trainer, n_team),
+            _team_result({key: getattr(team_trainer, key) for key in _TEAM_CV_KEYS},
+                         team_trainer.feature_importance or [], n_team),
             _bootstrap_player_result(prop_trainer),
             errors,
             None,
@@ -748,16 +635,8 @@ def run_training(days_back=None, use_cache=True, tune=False, verbose=True, espn_
         f"Promotion gate decision: {decision}" if decision else "Promotion gate failed"
     ]
     results["errors"].extend(error_list)
-    if _is_technical_gate_failure(gate_result) or decision not in (
-        "promote", "rejected", "insufficient_data", "no_incumbent",
-        "error", "publish_failed",
-    ) or (decision == "promote" and gate_result.get("published") is False):
-        results["technical_error"] = (
-            gate_result.get("technical_error")
-            or "Promotion gate failed: decision=promote but models were not published"
-            if decision == "promote" and gate_result.get("published") is False
-            else gate_result.get("technical_error") or "; ".join(error_list)
-        )
+    if decision not in ("rejected", "insufficient_data"):
+        results["technical_error"] = "; ".join(error_list)
     _report_promotion_outcome(
         gate_result, models_dir=resolved_models_dir, games_df=games_df,
         cutoff=cutoff, verbose=verbose,
@@ -827,41 +706,8 @@ def _build_parser():
 
 def _cli_exit_code(result):
     """0 for a completed promotion/rejection; nonzero on technical error."""
-    if not isinstance(result, dict):
-        return 1
-    if result.get("technical_error"):
-        return 1
-    decision = result.get("decision") or result.get("outcome")
-    if decision in ("error", "publish_failed"):
-        return 1
-    if decision == "promote":
-        team = result.get("team_model") if isinstance(result.get("team_model"), dict) else {}
-        if result.get("published") is False and not team.get("trained"):
-            return 1
-        return 0
-    if decision in ("rejected", "insufficient_data", "no_incumbent"):
-        return 1 if _is_technical_gate_failure(result) else 0
-    team = result.get("team_model") if isinstance(result.get("team_model"), dict) else {}
-    if team.get("trained"):
-        return 0
-    if result.get("errors"):
-        return 1
-    return 0
-
-
-def _run_gate_cli(args):
-    """``--gate`` path: route through the normal training flow (gate + history)."""
-    result = run_training(
-        days_back=getattr(args, "days", None),
-        use_cache=True,
-        tune=bool(getattr(args, "tune", False)),
-        verbose=True,
-        espn_sync=bool(getattr(args, "espn", False)),
-        espn_season=getattr(args, "espn_season", DEFAULT_ESPN_SEASON),
-        models_dir=MODELS_DIR,
-        backup_dir=None,
-    )
-    return _cli_exit_code(result)
+    failed = result.get("technical_error") or result.get("decision") in ("error", "publish_failed")
+    return 1 if failed else 0
 
 
 def main(argv=None):
@@ -889,11 +735,9 @@ def main(argv=None):
         return 2
 
     try:
-        if args.gate:
-            return _run_gate_cli(args)
         if args.quick:
             result = quick_train(**espn_kwargs)
-        elif args.cached:
+        elif args.gate or args.cached:
             result = run_cached_training(days_back=args.days, tune=args.tune, **espn_kwargs)
         else:
             result = run_full_training(days_back=args.days, tune=args.tune, **espn_kwargs)

@@ -42,7 +42,6 @@ DEFAULT_TEAM_PARAMS = {
     "winner_lr_params": {"C": 0.1},
     "winner_xgb_params": {"max_depth": 2, "marker": "default"},
     "margin_ridge_alpha": 500.0,
-    "margin_huber_alpha": 100.0,
     "core_features": ["f"],
 }
 
@@ -51,7 +50,6 @@ TUNED_TEAM_PARAMS = {
     "winner_lr_params": {"C": 0.99},
     "winner_xgb_params": {"max_depth": 9, "marker": "tuned"},
     "margin_ridge_alpha": 123.0,
-    "margin_huber_alpha": 456.0,
     "core_features": ["f", "elo_win_prob"],
 }
 

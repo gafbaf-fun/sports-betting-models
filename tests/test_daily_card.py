@@ -377,7 +377,7 @@ class BuildDailyCardTests(unittest.TestCase):
         self.assertEqual(sz["parlay_stake"], 1.0)
         self.assertEqual(sz["singles_budget"], 34.0)
         self.assertEqual(sz["bankroll"], 35.0)
-        self.assertEqual(sz["all_lose_net"], -35.0)
+        self.assertEqual(sz["outcomes"]["0/3"][0]["net"], -35.0)
         md = daily_card.render_card_markdown(card)
         self.assertIn("## Sizing — $35.00 bankroll ($34.00 singles + $1.00 parlay)", md)
         self.assertNotIn("## Sizing — $35.50", md)

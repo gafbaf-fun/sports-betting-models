@@ -68,9 +68,6 @@ ODDS_SOURCE = os.getenv("ODDS_SOURCE", "espn")  # "espn" (free) or "odds_api"
 # AI analyst
 ANALYST_PROVIDER = os.getenv("ANALYST_PROVIDER", "opencode_cli")  # "opencode_cli", "openai_compat" or "gemini"
 OPENCODE_MODEL = os.getenv("OPENCODE_MODEL", "opencode/deepseek-v4.1-flash-free")
-OPENAI_COMPAT_BASE_URL = os.getenv("OPENAI_COMPAT_BASE_URL", "https://openrouter.ai/api/v1")
-OPENAI_COMPAT_API_KEY = os.getenv("OPENAI_COMPAT_API_KEY", "")
-OPENAI_COMPAT_MODEL = os.getenv("OPENAI_COMPAT_MODEL", "deepseek/deepseek-chat-v3-0324:free")
 
 # Player prop markets
 PLAYER_PROP_ALTERNATE_MARKETS = (

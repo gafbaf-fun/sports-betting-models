@@ -679,21 +679,6 @@ def get_cached_season_averages(season=NBA_CURRENT_SEASON_YEAR, max_age_hours=24,
         )
 
 
-def get_recent_active_players_from_db(days=7, conn=None):
-    cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
-    with _db_session(conn) as c:
-        df = pd.read_sql_query(
-            """SELECT DISTINCT player_id, player_name, team
-               FROM player_game_stats
-               WHERE game_date >= ? AND min IS NOT NULL AND min != '00:00' AND min != '0'""",
-            c,
-            params=(cutoff,),
-        )
-    if df.empty:
-        return []
-    return df.rename(columns={"team": "team_abbrev"}).to_dict("records")
-
-
 if __name__ == "__main__":
     conn = get_connection()
     print(f"Database ready at: {DATABASE_PATH}")

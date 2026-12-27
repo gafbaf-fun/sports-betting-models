@@ -235,7 +235,7 @@ class ComputeStakesTests(unittest.TestCase):
         self.assertTrue(all(isinstance(s, int) for s in stakes), stakes)
         self.assertEqual(sum(stakes), 34)
         # Nets use the effective bankroll (budget + rounded parlay), not the raw 35.5.
-        self.assertEqual(sz["all_lose_net"], -35.0)
+        self.assertEqual(sz["outcomes"]["0/3"][0]["net"], -35.0)
         self.assertTrue(_goal_holds(sz))
 
     def test_whole_dollars_lower_bound_rounds_up_for_odd_equal_stakes(self):

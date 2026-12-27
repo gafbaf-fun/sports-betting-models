@@ -116,7 +116,9 @@ class TestCaptureSnapshot(unittest.TestCase):
     def test_saves_odds_and_predictions(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = self._db(tmp)
-            with patch("model.nfl.clv_tracker.score_nfl_slate", return_value=self._scored()) as score, \
+            # An empty model folder, so a locally trained model's version is not picked up.
+            with patch("config.NFL_MODEL_DIR", tmp), \
+                 patch("model.nfl.clv_tracker.score_nfl_slate", return_value=self._scored()) as score, \
                  patch("model.nfl.clv_tracker.fetch_espn_nfl_odds") as fetch:
                 summary = capture_nfl_odds_snapshot(
                     odds_df=self._pregame_frame(), db_path=db, now=NOW, with_predictions=True,

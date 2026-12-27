@@ -294,39 +294,6 @@ def get_active_players_from_box_scores(days=7):
     return unique_players
 
 
-def refresh_player_cache_from_recent_games(days=3, season=NBA_CURRENT_SEASON_YEAR, force_refresh=False):
-    """Refresh player season averages cache using active players from DB (or API fallback)."""
-    from model.database import (
-        get_connection, get_cached_season_averages, get_recent_active_players_from_db
-    )
-
-    print(f"\n=== Refreshing Player Cache (last {days} days) ===")
-    conn = get_connection()
-    active_players = get_recent_active_players_from_db(days=days, conn=conn)
-    if not active_players:
-        print("No recent data in DB, falling back to API for active players...")
-        conn.close()
-        active_players = get_active_players_from_box_scores(days=days)
-        conn = get_connection()
-
-    if not active_players:
-        conn.close()
-        return 0
-
-    if force_refresh:
-        to_fetch = active_players
-    else:
-        cached_df = get_cached_season_averages(season=season, max_age_hours=24, conn=conn)
-        cached_names = set(cached_df["player_name"].str.lower()) if not cached_df.empty else set()
-        to_fetch = [p for p in active_players if p["player_name"].lower() not in cached_names]
-
-    print(f"Players needing refresh: {len(to_fetch)}")
-    fetched = _fetch_and_store_averages(to_fetch, season, conn, progress_every=10) if to_fetch else 0
-    conn.close()
-    print(f"Fetched/updated {fetched} player season averages")
-    return fetched
-
-
 def populate_full_season_cache(season=NBA_CURRENT_SEASON_YEAR, max_age_hours=168):
     """ONE-TIME: Populate cache with all active players' season averages."""
     from model.database import get_connection, get_cached_season_averages

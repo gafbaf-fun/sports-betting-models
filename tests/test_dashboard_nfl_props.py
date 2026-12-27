@@ -50,7 +50,6 @@ def _fair(**overrides):
         pricing_badge="[FAIR ODDS ONLY]",
         odds_estimated=True,
         injury_status=None,
-        target_odds=-105,
     )
     row.update(overrides)
     return row

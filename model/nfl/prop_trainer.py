@@ -483,10 +483,7 @@ class NFLPropModelTrainer:
             "mae": _mae(y[valid], mu_oof[valid]) if valid.any() else None,
             "rmse": _rmse(y[valid], mu_oof[valid]) if valid.any() else None,
             "r2": _r2(y[valid], mu_oof[valid]) if valid.any() else None,
-            "blend_weights": [float(v) for v in weights],
-            "df": float(df_t),
             "scale_mult": float(scale_mult),
-            "scale_params": {k: float(v) for k, v in scale_params.items()},
             "recency_weight_base": 0.80,
             "max_train_season": float(max_train_season),
         }
@@ -625,14 +622,6 @@ class NFLPropModelTrainer:
             "r2": _r2(y[valid_both], proj_oof[valid_both]) if valid_both.any() else None,
             "mean_pred": float(np.mean(proj_oof[valid_both])) if valid_both.any() else None,
             "mean_actual_pos": float(np.mean(np.maximum(y[valid_both], 0.0))) if valid_both.any() else None,
-            "p_pos_weights": [float(v) for v in p_weights],
-            "mu_pos_weights": [float(v) for v in mu_weights],
-            "smearing": float(smearing),
-            "mean_recon_scalar": float(recon),
-            "gamma_shapes": {str(k): float(v) for k, v in gamma_shapes.items()},
-            "gamma_shape_beta": float(gamma_beta_by_bucket.get("global", 0.0)),
-            "gamma_shape_beta_by_bucket": {str(k): float(v) for k, v in gamma_beta_by_bucket.items()},
-            "gamma_shape_ref_mu": float(gamma_ref_mu),
         }
         return bundle, metrics
 
@@ -679,9 +668,6 @@ class NFLPropModelTrainer:
             "mae": _mae(y[valid], mu_oof[valid]) if valid.any() else None,
             "rmse": _rmse(y[valid], mu_oof[valid]) if valid.any() else None,
             "r2": _r2(y[valid], mu_oof[valid]) if valid.any() else None,
-            "blend_weights": [float(v) for v in weights],
-            "r_global": (None if r_global is None else float(r_global)),
-            "r_by_bucket": {str(k): (None if v is None else float(v)) for k, v in r_by_bucket.items()},
         }
         return bundle, metrics
 
@@ -735,7 +721,6 @@ class NFLPropModelTrainer:
                 "log_loss": float(_sk_log_loss(y_bin[valid].astype(int), pv, labels=[0, 1])),
                 "ece": float(expected_calibration_error(y_bin[valid], pv)),
             })
-        metrics["blend_weights"] = [float(v) for v in weights]
         return bundle, metrics
 
     # -- persistence ---------------------------------------------------------

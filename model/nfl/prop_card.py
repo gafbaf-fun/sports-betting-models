@@ -853,7 +853,6 @@ def score_nfl_props_slate(season=None, week=None, season_type=None, source="auto
         "season": season_out,
         "week": week_out,
         "source": fetched_label or source,
-        "source_label": fetched_label or source,
         "go_live_markets": go_live_markets,
         "informational_only": bool(informational_only),
         "live_games_skipped": live_games_skipped,
@@ -976,7 +975,6 @@ def assemble_nfl_prop_card(scored_slate, bankroll=100.0, max_picks=DEFAULT_PROP_
             "side": raw.get("side") or _clean_text(row.get("best_side")),
             "reason": reason,
             "ev": raw.get("ev") if raw.get("ev") is not None else _num(row.get("best_ev")),
-            "raw_best_ev": raw.get("ev"),
             "pricing_mode": _clean(row.get("pricing_mode")),
             "model_status": _clean(row.get("model_status")),
         })
@@ -1204,8 +1202,6 @@ def assemble_nfl_prop_card(scored_slate, bankroll=100.0, max_picks=DEFAULT_PROP_
             row, "over", _num(row.get("over_ev")), _num(row.get("fair_over_odds")),
             _num(row.get("p_over")), 0.0, "[FAIR ODDS ONLY]", True,
         )
-        pick["target_odds"] = _num(row.get("min_profitable_over_odds"))
-        pick["shop_at_or_above"] = _num(row.get("min_profitable_over_odds"))
         fair_odds_shopping.append(pick)
         per_player[pkey] = per_player.get(pkey, 0) + 1
         per_game[gkey] = per_game.get(gkey, 0) + 1
@@ -1348,7 +1344,7 @@ def render_nfl_prop_card_markdown(card):
                 f"| {target.get('player_name')} | {target.get('display_line') or _fmt_line(target.get('line'))} {target.get('prop_type') or ''} | "
                 f"{_pct_text(target.get('p_over'))} | "
                 f"{_fmt_american(target.get('fair_over_odds') or target.get('odds'))} | "
-                f"{_fmt_american(target.get('min_profitable_over_odds') or target.get('target_odds'))} | "
+                f"{_fmt_american(target.get('min_profitable_over_odds'))} | "
                 f"{target.get('pricing_badge') or '[FAIR ODDS ONLY]'} |"
             )
     lines.append("")
@@ -2202,7 +2198,6 @@ def _user_bet_to_bet(row):
         "id": row.get("id"),
         "sport": row.get("sport") or "nfl",
         "bet_type": bet_type,
-        "bet_type_row": bet_type,
         "game_id": game_id_value,
         "nfl_game_id": nfl_game_id,
         "canonical_game_id": nfl_game_id if match else None,
@@ -2248,17 +2243,14 @@ def settle_nfl_user_bets(scores_df=None, boxscores_by_event=None, conn=None, nfl
         conn = get_connection()
     details = []
     try:
-        try:
-            cursor = conn.execute(
-                """SELECT * FROM user_bets
-                   WHERE resolved_at IS NULL AND actual_result IS NULL
-                     AND LOWER(COALESCE(sport, 'nba')) = 'nfl'
-                   ORDER BY id"""
-            )
-            columns = [d[0] for d in cursor.description]
-            db_rows = [dict(zip(columns, r)) for r in cursor.fetchall()]
-        except Exception:
-            db_rows = []
+        cursor = conn.execute(
+            """SELECT * FROM user_bets
+               WHERE resolved_at IS NULL AND actual_result IS NULL
+                 AND LOWER(COALESCE(sport, 'nba')) = 'nfl'
+               ORDER BY id"""
+        )
+        columns = [d[0] for d in cursor.description]
+        db_rows = [dict(zip(columns, r)) for r in cursor.fetchall()]
 
         if standalone_only:
             # Dashboard standalone ids: canonical game id, a bare ESPN event

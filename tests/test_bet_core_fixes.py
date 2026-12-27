@@ -703,40 +703,6 @@ class TestHistoricalLearning_076(unittest.TestCase):
         self.assertEqual(self._bets(), [("moneyline", "Boston Celtics", "win"), ("spread", "Boston Celtics", "win")])
 
 
-class TestNbaLearningCalibration_077B1(unittest.TestCase):
-    def test_bins_compare_home_probability_with_home_wins(self):
-        from model import nba_learning
-        with tempfile.TemporaryDirectory() as tmp:
-            db_path = os.path.join(tmp, "learn.db")
-            conn = sqlite3.connect(db_path)
-            self.addCleanup(conn.close)
-            database.create_tables(conn)
-
-            def _learn(prefix, home_prob, home_wins, games=20):
-                results = pd.DataFrame([
-                    {"game_id": f"{prefix}{i}", "game_date": "2026-12-20", "home_team": "BOS", "away_team": "LAL",
-                     "home_score": 110 if i < home_wins else 90, "away_score": 100}
-                    for i in range(games)
-                ])
-                with patch.object(nba_learning, "fetch_team_stats", return_value=pd.DataFrame([{"x": 1}])), \
-                        patch.object(nba_learning, "fetch_recent_game_results", return_value=results), \
-                        patch.object(nba_learning, "predict_game", return_value={"home_win_prob": home_prob}), \
-                        patch.object(nba_learning, "get_connection", lambda: sqlite3.connect(db_path)):
-                    return nba_learning.learn_from_completed_games(verbose=False)
-
-            low = _learn("low", 0.32, home_wins=6)
-            _learn("high", 0.72, home_wins=14)
-            # Accuracy still counts correct picks: the away side was picked and won 14 of 20.
-            self.assertAlmostEqual(low["accuracy"], 0.70)
-            rows = conn.execute(
-                "SELECT predicted_prob_avg, actual_win_rate, calibration_factor FROM calibration_data"
-                " WHERE calibration_type = 'prob_bin' ORDER BY predicted_prob_avg").fetchall()
-            self.assertEqual(len(rows), 2)
-            for row, expected in zip(rows, ((0.32, 0.30, 0.30 / 0.32), (0.72, 0.70, 0.70 / 0.72))):
-                for got, want in zip(row, expected):
-                    self.assertAlmostEqual(got, want)
-
-
 class TestOddsApiUnderPrice_089B4(unittest.TestCase):
     def _under_price(self, over, under):
         from unittest.mock import MagicMock

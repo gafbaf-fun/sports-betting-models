@@ -1359,39 +1359,26 @@ def settle_nfl_pending_bets(scores_df=None, conn=None, ledger_path=None, account
                 profit = _profit(bet, status, price)
             if _finite(profit) is None:
                 return
-            bet["status"] = status
-            bet["actual_result"] = text
-            bet["profit_loss"] = round(float(profit), 2)
-            bet["settled_at"] = now_iso
-            if actual_stat != "__unset__":
-                bet["actual_stat"] = actual_stat
-            if void_reason:
-                bet["void_reason"] = void_reason
             result = {
                 "status": status,
                 "actual_result": text,
-                "profit_loss": bet["profit_loss"],
+                "profit_loss": round(float(profit), 2),
                 "settled_at": now_iso,
             }
             if actual_stat != "__unset__":
                 result["actual_stat"] = actual_stat
             if void_reason:
                 result["void_reason"] = void_reason
-            detail_entry = {
-                "bet_id": bet.get("bet_id"),
-                "status": status,
-                "result": text,
-                "profit_loss": bet["profit_loss"],
-            }
-            if actual_stat != "__unset__":
-                detail_entry["actual_stat"] = actual_stat
-            if void_reason:
-                detail_entry["void_reason"] = void_reason
+            bet.update(result)
             bet_id = bet.get("bet_id")
             if bet_id not in staged:
                 staged_order.append(bet_id)
             staged[bet_id] = result
-            staged_details[bet_id] = detail_entry
+            staged_details[bet_id] = {
+                "bet_id": bet_id,
+                "result": text,
+                **{key: value for key, value in result.items() if key not in ("actual_result", "settled_at")},
+            }
 
         for bet in work_bets:
             if not _is_nfl_pending(bet) or bet.get("bet_type") == "parlay":
@@ -1445,15 +1432,7 @@ def settle_nfl_pending_bets(scores_df=None, conn=None, ledger_path=None, account
                                 continue
                             if fresh_bet.get("status") != "PENDING":
                                 continue
-                            result = staged[bet_id]
-                            fresh_bet["status"] = result["status"]
-                            fresh_bet["actual_result"] = result["actual_result"]
-                            fresh_bet["profit_loss"] = result["profit_loss"]
-                            fresh_bet["settled_at"] = result["settled_at"]
-                            if "actual_stat" in result:
-                                fresh_bet["actual_stat"] = result["actual_stat"]
-                            if "void_reason" in result:
-                                fresh_bet["void_reason"] = result["void_reason"]
+                            fresh_bet.update(staged[bet_id])
                             applied_ids.add(bet_id)
                         if applied_ids:
                             fresh_ledger["updated_at"] = now_iso

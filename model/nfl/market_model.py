@@ -41,7 +41,6 @@ from model.nfl.model_trainer import (  # noqa: E402
     _logit as _clip_logit,
     _mae,
     _meta_float,
-    _positive_proba,
     _predict_scaled,
     _rmse,
     _row_vector,
@@ -70,13 +69,6 @@ def coerce_american(value, default=None):
     """Return a finite American price, or ``default`` when the value is unusable."""
     odds = _finite(value)
     return default if odds is None or abs(odds) < 100 else odds
-
-
-def _blend_probs(p_model, p_market, p_resid, alpha, beta):
-    base = float(alpha) * _clip_logit(p_model) + (1.0 - float(alpha)) * _clip_logit(p_market)
-    adj = float(beta) * _clip_logit(p_resid)
-    adj = np.clip(adj, -RESIDUAL_LOGIT_CAP, RESIDUAL_LOGIT_CAP)
-    return expit(base + adj)
 
 
 def _extract_oof(oof_signal_a, n_rows):
@@ -503,12 +495,6 @@ class NFLSignalBTrainer:
         residual = self.ml_residual
         if residual is None or self.ml_is_market_only:
             return float(p_market)
-        if len(residual) == 2:
-            # Legacy artifact: (scaler, LogisticRegression) + alpha/beta blend.
-            scaler, model = residual
-            z = _row_vector(features, self.residual_columns)
-            p_resid = float(_positive_proba(model, scaler.transform(z))[0])
-            return float(_blend_probs(p_signal, p_market, p_resid, self.alpha_ml, self.beta_ml))
         scaler, w0, w_resid = residual
         z = scaler.transform(_row_vector(features, self.residual_columns))
         offset = _clip_logit(np.array([p_market]))
@@ -578,11 +564,6 @@ class NFLSignalBTrainer:
             if key == "version":
                 continue
             setattr(model, key, value)
-        if "ml_is_market_only" not in state:
-            # Old artifact (LogisticRegression residual + alpha/beta blend).
-            model.ml_is_market_only = bool(
-                float(model.alpha_ml or 0.0) == 0.0 and float(model.beta_ml or 0.0) == 0.0
-            )
         model.is_trained = True
         return model
 

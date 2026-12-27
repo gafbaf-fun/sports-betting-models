@@ -932,12 +932,24 @@ class TestAuditH1InjuryStubOverwrite(unittest.TestCase):
         }]
         return summary
 
-    def test_injury_out_map_stores_espn_id(self):
-        out = m._injury_out_map(self._maye_like_summary())
-        entry = out["4431452"]
-        self.assertEqual(entry["espn_id"], "4431452")
-        self.assertIs(out["name:drakemaye"], entry)
-        self.assertEqual(out["name:drakemaye"]["espn_id"], "4431452")
+    def test_injury_entries_keep_espn_id_and_every_status(self):
+        summary = self._maye_like_summary()
+        summary["injuries"][0]["injuries"].append(
+            {"status": "Questionable", "athlete": {"id": "888", "displayName": "Game Time"}})
+        self.assertEqual([(e["espn_id"], e["name"], e["status"]) for e in m._injury_entries(summary)], [
+            ("4431452", "Drake Maye", "Out"), ("666", "Hurt Player", "Out"),
+            ("777", "Reserve Zero", "Injured Reserve"), ("888", "Game Time", "Questionable")])
+        # Only Out/IR players absent from the boxscore get a stub.
+        self.assertNotIn("888", m.parse_espn_nfl_player_boxscore(summary))
+
+    def test_two_injured_players_with_one_name_each_get_a_stub(self):
+        summary = self._maye_like_summary()
+        summary["injuries"][0]["injuries"].append(
+            {"status": "Out", "athlete": {"id": "667", "displayName": "Hurt Player"}})
+        lookup = m.parse_espn_nfl_player_boxscore(summary)
+        for espn_id in ("666", "667"):
+            self.assertTrue(lookup[espn_id]["listed_out"])
+            self.assertFalse(lookup[espn_id]["active_in_boxscore"])
 
     def test_boxscore_player_not_overwritten_by_injury_stub(self):
         lookup = m.parse_espn_nfl_player_boxscore(self._maye_like_summary())

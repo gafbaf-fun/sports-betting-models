@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from config import DEFAULT_BOOKMAKER
-from model.daily_card import eastern_date, has_tipped_off, team_injury_summary
+from model.daily_card import _injury_context, eastern_date, has_tipped_off, team_injury_summary
 from model.ev_calculator import calculate_ev
 from model.utils import american_to_decimal, american_to_implied_prob
 
@@ -140,27 +140,10 @@ def _team_injury_context(team, opponent, injuries_by_team):
     """(team_injuries, injury_flag, injury_note) mirroring the scored slate."""
     if not injuries_by_team:
         return None, None, None
-    try:
-        summary = {t: team_injury_summary(t, injuries_by_team) for t in (team, opponent) if t}
-    except Exception:
-        summary = None
-    flags, notes = [], []
-    for side_team in (team, opponent):
-        rows = (injuries_by_team or {}).get(side_team) or []
-        gtd, out = [], []
-        for row in rows:
-            status = str((row or {}).get("status") or "").strip()
-            if not status:
-                continue
-            if status.lower() == "out":
-                out.append(row.get("player"))
-            else:
-                gtd.append(f"{row.get('player')} ({status})")
-        if gtd:
-            flags.append(f"{side_team} GTD: {', '.join(gtd)}")
-        if out:
-            notes.append(f"{side_team} Out: {', '.join(out)}")
-    return summary, ("; ".join(flags) or None), ("; ".join(notes) or None)
+    candidate = _injury_context(
+        {"bet_type": "team", "home_team": team, "away_team": opponent, "team": team, "opponent": opponent},
+        injuries_by_team, {})
+    return candidate["team_injuries"], candidate["injury_flag"], candidate["injury_note"]
 
 
 def team_candidates(all_preds, injuries_by_team=None) -> List[Dict[str, Any]]:
@@ -453,24 +436,10 @@ def slate_fingerprint(slate) -> str:
 
 
 def capture_slate(slate, db_path=None):
-    """Archive a detail-page slate with no card, or None when it has no candidates.
-
-    Slates not built via ``build_slate`` get the same invalid-American-price
-    filter here, so such a price can never reach ``archive_slate`` through
-    any capture entry point.
-    """
+    """Archive a detail-page slate with no card, or None when it has no candidates."""
     if not slate or not (slate.get("candidates") or slate.get("out_players")):
         return None
     from model.nba_opportunities import archive_slate
-
-    raw_candidates = slate.get("candidates") or []
-    raw_out_players = slate.get("out_players") or []
-    candidates = [c for c in raw_candidates if _has_archivable_odds(c)]
-    out_players = [c for c in raw_out_players if _has_archivable_odds(c)]
-    if not candidates and not out_players:
-        return None
-    if len(candidates) != len(raw_candidates) or len(out_players) != len(raw_out_players):
-        slate = {**slate, "candidates": candidates, "out_players": out_players}
 
     if db_path is None:
         return archive_slate(slate)

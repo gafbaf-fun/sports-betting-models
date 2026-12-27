@@ -19,12 +19,12 @@ def _write(path, content="x"):
 def _make_models_dir(path):
     os.makedirs(path, exist_ok=True)
     # Minimal canonical files + metadata required by the gate.
-    for name in ("team_winner_model.pkl", "team_margin_model.pkl", "team_scaler.pkl",
+    for name in ("team_winner_model.pkl", "team_margin_model.pkl",
                  "team_feature_columns.pkl", "team_model_metadata.pkl",
                  "player_minutes_model.pkl", "player_model_metadata.pkl"):
         _write(os.path.join(path, name), f"content:{name}")
     for pt in ("points", "rebounds", "assists", "3pointers"):
-        for suffix in ("model.pkl", "scaler.pkl", "features.pkl"):
+        for suffix in ("model.pkl", "features.pkl"):
             _write(os.path.join(path, f"player_{pt}_{suffix}"), f"content:{pt}:{suffix}")
     joblib.dump(
         {"trained_at": "2026-01-01T00:00:00", "data_max_date": "2026-01-01"},

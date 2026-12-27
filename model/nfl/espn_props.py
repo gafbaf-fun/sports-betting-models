@@ -2092,11 +2092,9 @@ def _boxscore_players_list(summary):
     return []
 
 
-def _injury_out_map(summary):
-    """{espn_id: status, 'name:<norm>': status} for Out / Injured Reserve."""
-    out = {}
-    if not isinstance(summary, dict):
-        return out
+def _injury_entries(summary):
+    """One {status, team, name, espn_id} per listed player, any status, in ESPN's order."""
+    entries = []
     for block in summary.get("injuries") or []:
         if not isinstance(block, dict):
             continue
@@ -2105,24 +2103,18 @@ def _injury_out_map(summary):
             if not isinstance(injury, dict):
                 continue
             status = _clean_text(injury.get("status"))
-            if status not in ("Out", "Injured Reserve"):
-                continue
             athlete = injury.get("athlete") or {}
             if not isinstance(athlete, dict):
                 continue
             espn_id = _clean_text(athlete.get("id"))
             name = _clean_text(athlete.get("displayName") or athlete.get("fullName"))
-            entry = {
+            entries.append({
                 "status": status,
                 "team": normalize_nfl_team_abbrev(team),
                 "name": name,
                 "espn_id": espn_id,
-            }
-            if espn_id:
-                out[str(espn_id)] = entry
-            if name:
-                out[f"name:{normalize_nfl_player_name(name)}"] = entry
-    return out
+            })
+    return entries
 
 
 def _scoring_play_participants(play):
@@ -2425,50 +2417,19 @@ def parse_espn_nfl_player_boxscore(summary, roster_map=None, db_path=None, game_
                         continue
                     stats[field] = _parse_box_number(raw)
 
-    # Injuries: remember Out/IR statuses; stub entries are created below.
-    injury_out = _injury_out_map(summary if isinstance(summary, dict) else {})
+    # Injuries: remember every status, and add a stub for each Out/IR player
+    # who never appeared in the boxscore (existing players stay active).
     injury_status_by_key = {}
-    if isinstance(summary, dict):
-        for block in summary.get("injuries") or []:
-            if not isinstance(block, dict):
-                continue
-            for injury in block.get("injuries") or []:
-                if not isinstance(injury, dict):
-                    continue
-                athlete = injury.get("athlete") or {}
-                if not isinstance(athlete, dict):
-                    continue
-                status = _clean_text(injury.get("status"))
-                espn_id = _clean_text(athlete.get("id"))
-                name = _clean_text(athlete.get("displayName") or athlete.get("fullName"))
-                if espn_id:
-                    injury_status_by_key[str(espn_id)] = status
-                if name:
-                    injury_status_by_key[f"name:{normalize_nfl_player_name(name)}"] = status
-
-    _before_injury_ids = {id(s) for s in player_order}
-    _seen_injury_entries = set()
-    for key, entry in injury_out.items():
-        if id(entry) in _seen_injury_entries:
-            continue
-        _seen_injury_entries.add(id(entry))
-        # The same entry is stored under both espn_id and "name:<norm>"
-        # keys; process it once (prefer the espn_id form when present).
-        if key.startswith("name:") and entry.get("espn_id"):
-            continue
-        espn_id = entry.get("espn_id") or (None if key.startswith("name:") else key)
-        name = entry.get("name")
-        # Existing boxscore player? Never create a second stub for them
-        # and never clear active_in_boxscore.
-        _existing = None
-        if espn_id and str(espn_id) in players:
-            _existing = players[str(espn_id)]
-        elif not espn_id and name and normalize_nfl_player_name(name) in players_by_norm:
-            _existing = players_by_norm[normalize_nfl_player_name(name)]
-        _, stats = get_or_create(espn_id, name, entry.get("team"))
-        if stats is not None and _existing is None and id(stats) not in _before_injury_ids:
-            # Injury-only stub: never appeared in the boxscore.
-            stats["active_in_boxscore"] = False
+    boxscore_ids = {id(s) for s in player_order}
+    for entry in _injury_entries(summary if isinstance(summary, dict) else {}):
+        if entry["espn_id"]:
+            injury_status_by_key[entry["espn_id"]] = entry["status"]
+        if entry["name"]:
+            injury_status_by_key[f"name:{normalize_nfl_player_name(entry['name'])}"] = entry["status"]
+        if entry["status"] in ("Out", "Injured Reserve"):
+            _, stats = get_or_create(entry["espn_id"], entry["name"], entry["team"])
+            if stats is not None and id(stats) not in boxscore_ids:
+                stats["active_in_boxscore"] = False
 
     # Fumble-recovery TDs via scoringPlays (raw counts per player), split
     # into own-fumble (already in rushing/receiving TDs by ESPN) and
@@ -2522,43 +2483,17 @@ def parse_espn_nfl_player_boxscore(summary, roster_map=None, db_path=None, game_
             _db_name = _clean_text(
                 _db_row.get("player_display_name") or _db_row.get("player_name")
             )
-            _db_norm = normalize_nfl_player_name(_db_name) if _db_name else ""
-            _existing = None
-            if _db_espn and _db_espn in players:
-                _existing = players[_db_espn]
-            elif not _db_espn and _db_norm and _db_norm in players_by_norm:
-                _existing = players_by_norm[_db_norm]
-            if _existing is not None:
-                _existing["played_snaps"] = True
-                _existing["active_in_boxscore"] = True
-                if _db_row.get("player_id") and not _existing.get("player_id"):
-                    _existing["player_id"] = _db_row.get("player_id")
-                    _existing["gsis_id"] = _db_row.get("player_id")
-                if _db_espn and not _existing.get("espn_player_id"):
-                    _existing["espn_player_id"] = _db_espn
-                    _existing["espn_id"] = _db_espn
-                if _db_row.get("position") and not _existing.get("position"):
-                    _existing["position"] = _db_row.get("position")
-                _apply_db_row_stats(_existing, _db_row)
+            _, _stats = get_or_create(_db_espn, _db_name, _clean_text(_db_row.get("team")))
+            if _stats is None:
                 continue
-            _, _new_stats = get_or_create(
-                _db_espn, _db_name,
-                _clean_text(_db_row.get("team")),
-            )
-            if _new_stats is None:
-                continue
-            _new_stats["played_snaps"] = True
-            _new_stats["active_in_boxscore"] = True
-            _new_stats["listed_out"] = False
-            _new_stats["dnp"] = False
-            if _db_row.get("player_id"):
-                _new_stats["player_id"] = _db_row.get("player_id")
-                _new_stats["gsis_id"] = _db_row.get("player_id")
-            if _db_row.get("position") and not _new_stats.get("position"):
-                _new_stats["position"] = _db_row.get("position")
-            _apply_db_row_stats(_new_stats, _db_row)
-            if _new_stats not in player_order:
-                player_order.append(_new_stats)
+            _stats["played_snaps"] = True
+            _stats["active_in_boxscore"] = True
+            if _db_row.get("player_id") and not _stats.get("player_id"):
+                _stats["player_id"] = _db_row.get("player_id")
+                _stats["gsis_id"] = _db_row.get("player_id")
+            if _db_row.get("position") and not _stats.get("position"):
+                _stats["position"] = _db_row.get("position")
+            _apply_db_row_stats(_stats, _db_row)
 
     # Finalize each player: roster ids, defensive/INT de-duplication,
     # fumble extra beyond boxscore TDs, anytime TDs, DNP flags.

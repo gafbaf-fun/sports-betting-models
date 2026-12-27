@@ -111,9 +111,7 @@ install_agent() {
 
 uninstall_agent() {
     launchctl bootout "${DOMAIN}" "$PLIST" 2>/dev/null || true
-    if [ -f "$PLIST" ]; then
-        rm -f "$PLIST"
-    fi
+    rm -f "$PLIST"
     echo "${LABEL}: uninstalled"
 }
 

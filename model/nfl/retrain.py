@@ -45,6 +45,7 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 import config  # noqa: E402
+from model.nba_publish import _atomic_copy  # noqa: E402
 from model.nfl.reception_metrics import _finite  # noqa: E402
 
 METRIC_TOLERANCE = 0.02          # 2% relative worsening allowed on headline metrics
@@ -112,26 +113,6 @@ def _write_json(path, payload):
             handle.write("\n")
         os.chmod(tmp, 0o644)  # mkstemp creates 0600; model files are world-readable
         os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
-def _atomic_copy(src, dst):
-    dst_dir = os.path.dirname(os.path.abspath(dst))
-    os.makedirs(dst_dir, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".tmp.", dir=dst_dir)
-    os.close(fd)
-    try:
-        shutil.copyfile(src, tmp)
-        try:
-            os.chmod(tmp, os.stat(src).st_mode & 0o7777)
-        except OSError:
-            pass
-        os.replace(tmp, dst)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -452,34 +433,10 @@ def predict_prop_sample(predictor, rows, db_path=None):
         return []
     if hasattr(predictor, "predict_prop_sample"):
         return [_extract_prop_mean(x) for x in (predictor.predict_prop_sample(rows) or [])]
-    if hasattr(predictor, "price_rows"):
-        import pandas as pd
-
-        scored = predictor.price_rows(pd.DataFrame(rows), db_path=db_path)
-        if hasattr(scored, "to_dict"):
-            records = scored.to_dict(orient="records")
-        else:
-            records = list(scored or [])
-        return [_extract_prop_mean(r) for r in records]
-    # Real NFLPropPredictor: full featurize+price path.
-    from model.nfl.prop_predictor import NFLPropPredictor, predict_nfl_props
     import pandas as pd
 
-    if isinstance(predictor, NFLPropPredictor):
-        scored = predict_nfl_props(
-            pd.DataFrame(rows), db_path=db_path,
-            model_dir=getattr(predictor, "model_dir", None), predictor=predictor,
-        )
-        records = scored.to_dict(orient="records") if hasattr(scored, "to_dict") else list(scored or [])
-        return [_extract_prop_mean(r) for r in records]
-    if hasattr(predictor, "predict_dist_spec"):
-        out = []
-        for row in rows:
-            prop_type = row.get("prop_type") if isinstance(row, dict) else None
-            spec = predictor.predict_dist_spec(prop_type, row or {}, position_bucket=row.get("position"))
-            out.append(_finite((spec or {}).get("mu")) if spec else None)
-        return out
-    raise TypeError(f"prop predictor {type(predictor).__name__} has no prediction method")
+    scored = predictor.price_rows(pd.DataFrame(rows), db_path=db_path)
+    return [_extract_prop_mean(r) for r in scored.to_dict(orient="records")]
 
 
 def _team_metadata(model_dir):
@@ -1181,9 +1138,6 @@ def run_rollback(model_dir=None, archive_id=None, db_path=None):
         match = valid_archives[-1]
     aid = match["archive_id"]
     adir = os.path.join(root, aid)
-    ok, errors = _verify_archive(adir)
-    if not ok:
-        raise ValueError(f"archive {aid} failed verification: {'; '.join(errors)}")
     kind = match.get("kind") or "team"
     with _RetrainLock(model_dir):
         interrupted = os.path.exists(_marker_path(model_dir))

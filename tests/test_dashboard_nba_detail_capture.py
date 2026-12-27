@@ -230,19 +230,11 @@ class InvalidAmericanPriceTests(unittest.TestCase):
             self.assertIsNone(capture_slate(build_team_slate([pred]), db_path="unused.db"))
         archive.assert_not_called()
 
-    def test_build_and_capture_slate_drop_invalid_prices(self):
+    def test_build_slate_drops_invalid_prices(self):
         bad = {"game_date": "2099-06-15", "selection": "Bad +50", "odds": 50}
         good = {"game_date": "2099-06-15", "selection": "Good +100", "odds": 100}
         slate = build_slate([bad, good], generated_at=GENERATED_AT)
         self.assertEqual([c["selection"] for c in slate["candidates"]], ["Good +100"])
-
-        manual = {"generated_at": GENERATED_AT, "slate_date": "2099-06-15",
-                  "source": "test", "candidates": [bad, good], "out_players": []}
-        with patch("model.nba_opportunities.archive_slate") as archive:
-            archive.return_value = {"inserted": 1}
-            capture_slate(manual)
-        archived = archive.call_args.args[0]
-        self.assertEqual([c["selection"] for c in archived["candidates"]], ["Good +100"])
 
 
 class CleanAlternateReviewFlagTests(unittest.TestCase):

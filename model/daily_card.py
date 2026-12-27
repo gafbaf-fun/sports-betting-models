@@ -349,13 +349,7 @@ def _repair_rounded(stakes, decs, lower, parlay_stake, bankroll, k, min_profit):
     for _ in range(2000):
         if _verify_goal(stakes, decs, parlay_stake, bankroll, k, min_profit):
             return stakes
-        worst, worst_net = None, None
-        for combo in combinations(range(n), k):
-            net = _combo_net(stakes, decs, parlay_stake, bankroll, combo)
-            if net < min_profit - 1e-9 and (worst is None or net < worst_net):
-                worst, worst_net = combo, net
-        if worst is None:
-            return stakes
+        worst, _net = _worst_goal_combo(stakes, decs, parlay_stake, bankroll, k)
         if k == n:
             add_leg = max(range(n), key=lambda i: decs[i])
             donors = [i for i in range(n) if i != add_leg and stakes[i] - lower[i] >= 0.01]
@@ -649,7 +643,6 @@ def compute_stakes(
         },
         "outcomes": outcomes,
         "all_win_net": outcomes[f"{n}/{n}"][0]["net"],
-        "all_lose_net": round(-effective_bankroll, 2),
         "n": n,
         "method": requested_method,
         "method_used": method_used,
@@ -1665,29 +1658,20 @@ def settle_pending_bets(conn=None, ledger_path=None, verbose=True, account_path=
                 details.append({"bet_id": bet.get("bet_id"), "status": status, "result": text,
                                 "profit_loss": bet["profit_loss"]})
 
-            for bet in bets:
-                if not isinstance(bet, dict):
-                    continue
-                if bet.get("status") != "PENDING" or bet.get("bet_type") == "parlay":
-                    continue
-                # NBA and NFL share abbreviations (MIN, CLE, DET, ...). This grader
-                # only knows NBA box scores, so non-NBA bets stay pending for the
-                # NFL settler.
-                if daily_bet_tracker.normalize_sport(bet.get("sport")) != "nba":
-                    continue
-                graded = grade_single(conn, bet)
-                if graded:
-                    apply(bet, *graded)
-            for bet in bets:
-                if not isinstance(bet, dict):
-                    continue
-                if bet.get("status") != "PENDING" or bet.get("bet_type") != "parlay":
-                    continue
-                if daily_bet_tracker.normalize_sport(bet.get("sport")) != "nba":
-                    continue
-                graded = grade_parlay(bet, by_id)
-                if graded:
-                    apply(bet, *graded)
+            for parlays in (False, True):  # singles first: a parlay is graded from its settled legs
+                for bet in bets:
+                    if not isinstance(bet, dict):
+                        continue
+                    if bet.get("status") != "PENDING" or (bet.get("bet_type") == "parlay") != parlays:
+                        continue
+                    # NBA and NFL share abbreviations (MIN, CLE, DET, ...). This grader
+                    # only knows NBA box scores, so non-NBA bets stay pending for the
+                    # NFL settler.
+                    if daily_bet_tracker.normalize_sport(bet.get("sport")) != "nba":
+                        continue
+                    graded = grade_parlay(bet, by_id) if parlays else grade_single(conn, bet)
+                    if graded:
+                        apply(bet, *graded)
 
             # The ledger is what the account is paid from, so it alone settles a
             # bet. Stage the user_bets rows first (a locked database then leaves

@@ -10,11 +10,9 @@ cd "$ROOT"
 
 PYTHON_BIN=""
 for candidate in ".venv/bin/python3" "/usr/bin/python3" "python3"; do
-    if [ -x "$candidate" ] || command -v "$candidate" >/dev/null 2>&1; then
-        if "$candidate" -c "import pandas, numpy" >/dev/null 2>&1; then
-            PYTHON_BIN="$candidate"
-            break
-        fi
+    if "$candidate" -c "import pandas, numpy" >/dev/null 2>&1; then
+        PYTHON_BIN="$candidate"
+        break
     fi
 done
 
